@@ -121,7 +121,7 @@ pub fn skitch_arrow_polygon(start: Point, end: Point, stroke_width: f32) -> Opti
     let nx = -uy;
     let ny = ux;
 
-    let head_len = (stroke_width * 5.2).clamp(16.0, len * 0.45);
+    let head_len = (stroke_width * 5.2).min(len * 0.45).max(4.0);
     let neck_dist = len - head_len;
     let neck = Point::new(start.x + ux * neck_dist, start.y + uy * neck_dist);
 
@@ -163,5 +163,12 @@ mod tests {
         let physical = logical.to_physical(1.5);
         assert_eq!(physical, Point::new(150.0, 300.0));
         assert_eq!(physical.to_logical(1.5), logical);
+    }
+
+    #[test]
+    fn skitch_arrow_handles_short_drags_without_panic() {
+        assert!(skitch_arrow_polygon(Point::new(0.0, 0.0), Point::new(2.0, 0.0), 3.0).is_none());
+        let poly = skitch_arrow_polygon(Point::new(0.0, 0.0), Point::new(6.0, 0.0), 4.0);
+        assert!(poly.is_some());
     }
 }

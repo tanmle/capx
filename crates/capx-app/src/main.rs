@@ -209,12 +209,13 @@ fn run_overlay(cfg: AppConfig) -> anyhow::Result<()> {
     let pos_x = frame.monitor.x as f32 / scale;
     let pos_y = frame.monitor.y as f32 / scale;
 
-    // Borderless window sized to the desktop avoids Windows DWM exclusive-fullscreen flicker.
+    // Transparent borderless window prevents DWM exclusive-fullscreen flip flicker on Windows.
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_position([pos_x, pos_y])
             .with_inner_size([logical_w, logical_h])
             .with_decorations(false)
+            .with_transparent(true)
             .with_always_on_top(),
         ..Default::default()
     };
@@ -222,7 +223,11 @@ fn run_overlay(cfg: AppConfig) -> anyhow::Result<()> {
     eframe::run_native(
         "CapX",
         options,
-        Box::new(|_cc| Ok(Box::new(CapxOverlayApp::new(frame, cfg)))),
+        Box::new(|cc| {
+            let mut app = CapxOverlayApp::new(frame, cfg);
+            app.ensure_texture(&cc.egui_ctx);
+            Ok(Box::new(app))
+        }),
     )
     .map_err(|e| anyhow::anyhow!("overlay error: {e}"))
 }

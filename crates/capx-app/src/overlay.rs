@@ -80,7 +80,7 @@ impl CapxOverlayApp {
         }
     }
 
-    fn ensure_texture(&mut self, ctx: &egui::Context) -> &egui::TextureHandle {
+    pub fn ensure_texture(&mut self, ctx: &egui::Context) -> &egui::TextureHandle {
         self.texture.get_or_insert_with(|| {
             let size = [self.frame.image.width() as usize, self.frame.image.height() as usize];
             let color_image =
@@ -277,9 +277,11 @@ impl eframe::App for CapxOverlayApp {
                 self.delete_selected_annotation();
             }
 
-            if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::C))
-                && self.copy_to_clipboard(scale)
-            {
+            let copy_triggered = ctx.input(|i| {
+                i.events.iter().any(|e| matches!(e, egui::Event::Copy))
+                    || (i.modifiers.command && i.key_pressed(egui::Key::C))
+            });
+            if copy_triggered && self.copy_to_clipboard(scale) {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 return;
             }
@@ -846,11 +848,15 @@ fn draw_egui_annotation(painter: &egui::Painter, ann: &Annotation, is_selected: 
         AnnotationKind::Arrow { start, end } => {
             if let Some(poly) = skitch_arrow_polygon(*start, *end, ann.style.width) {
                 let pts: Vec<egui::Pos2> = poly.iter().map(|p| egui::pos2(p.x, p.y)).collect();
-                painter.add(egui::Shape::convex_polygon(
-                    pts,
-                    c,
-                    egui::Stroke::new(2.0_f32, egui::Color32::WHITE),
+                // Draw white outer halo first, then two guaranteed-convex pieces (shaft + head)
+                painter.add(egui::Shape::closed_line(
+                    pts.clone(),
+                    egui::Stroke::new(3.0_f32, egui::Color32::WHITE),
                 ));
+                let shaft = vec![pts[0], pts[1], pts[5], pts[6]];
+                let head = vec![pts[2], pts[3], pts[4]];
+                painter.add(egui::Shape::convex_polygon(shaft, c, egui::Stroke::NONE));
+                painter.add(egui::Shape::convex_polygon(head, c, egui::Stroke::NONE));
             }
         }
         AnnotationKind::Rect { rect, .. } => {
