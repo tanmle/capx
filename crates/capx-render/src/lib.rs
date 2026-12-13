@@ -103,14 +103,14 @@ pub fn render_composite(
                     let tx = position.x - crop_offset.x;
                     let ty = position.y - crop_offset.y;
                     for (ox, oy) in [
-                        (-1.5_f32, -1.5),
-                        (1.5, -1.5),
-                        (-1.5, 1.5),
-                        (1.5, 1.5),
-                        (0.0, -2.0),
-                        (0.0, 2.0),
-                        (-2.0, 0.0),
-                        (2.0, 0.0),
+                        (-1.0_f32, 0.0),
+                        (1.0, 0.0),
+                        (0.0, -1.0),
+                        (0.0, 1.0),
+                        (-0.7, -0.7),
+                        (0.7, -0.7),
+                        (-0.7, 0.7),
+                        (0.7, 0.7),
                     ] {
                         draw_text(&mut result, &font, content, tx + ox, ty + oy, *font_size, Color::WHITE);
                     }
@@ -463,11 +463,14 @@ fn lerp(a: u8, b: u8, t: f32) -> u8 {
 
 fn load_system_font() -> Option<FontArc> {
     let candidates = [
+        r"C:\Windows\Fonts\segoeuib.ttf",
+        r"C:\Windows\Fonts\arialbd.ttf",
         r"C:\Windows\Fonts\segoeui.ttf",
         r"C:\Windows\Fonts\arial.ttf",
         "/System/Library/Fonts/SFNS.ttf",
+        "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
         "/System/Library/Fonts/Supplemental/Arial.ttf",
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
     ];
     for path in candidates {
         if Path::new(path).exists()

@@ -1668,14 +1668,14 @@ fn draw_egui_annotation(painter: &egui::Painter, ann: &Annotation, is_selected: 
         } => {
             let font = egui::FontId::proportional(*font_size);
             for (ox, oy) in [
-                (-1.5_f32, -1.5),
-                (1.5, -1.5),
-                (-1.5, 1.5),
-                (1.5, 1.5),
-                (0.0, -2.0),
-                (0.0, 2.0),
-                (-2.0, 0.0),
-                (2.0, 0.0),
+                (-1.0_f32, 0.0),
+                (1.0, 0.0),
+                (0.0, -1.0),
+                (0.0, 1.0),
+                (-0.7, -0.7),
+                (0.7, -0.7),
+                (-0.7, 0.7),
+                (0.7, 0.7),
             ] {
                 painter.text(
                     egui::pos2(position.x + ox, position.y + oy),
@@ -1685,13 +1685,16 @@ fn draw_egui_annotation(painter: &egui::Painter, ann: &Annotation, is_selected: 
                     egui::Color32::WHITE,
                 );
             }
-            painter.text(
-                egui::pos2(position.x, position.y),
-                egui::Align2::LEFT_TOP,
-                content,
-                font,
-                c,
-            );
+            // Subtle bold pass on foreground text
+            for (ox, oy) in [(0.0_f32, 0.0), (0.4, 0.0)] {
+                painter.text(
+                    egui::pos2(position.x + ox, position.y + oy),
+                    egui::Align2::LEFT_TOP,
+                    content,
+                    font.clone(),
+                    c,
+                );
+            }
         }
     }
 
