@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 
 pub mod updater;
 
-use capx_core::{Project, ProjectRegistry};
+use capx_core::{Annotation, Project, ProjectRegistry};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -188,6 +188,35 @@ pub struct UploadedScreenshot {
     pub raw_url: String,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+pub struct RemoteScreenshotBundle {
+    pub id: String,
+    pub project_slug: String,
+    pub project_name: String,
+    pub base_url: String,
+    pub raw_url: String,
+    pub annotations: Vec<Annotation>,
+}
+
+pub fn fetch_screenshot_bundle(
+    server_url: &str,
+    code: &str,
+) -> Result<RemoteScreenshotBundle, SyncError> {
+    let url = format!(
+        "{}/api/capx/screenshots/by-code/{}",
+        server_url.trim_end_matches('/'),
+        code
+    );
+    let resp = reqwest::blocking::get(url)?;
+    if !resp.status().is_success() {
+        return Err(SyncError::Server {
+            status: resp.status().as_u16(),
+            body: resp.text().unwrap_or_default(),
+        });
+    }
+    Ok(resp.json()?)
+}
+
 /// Blocking HTTP client for `personal-timesheet` / `https://www.myday.io.vn/`.
 pub struct MyDayClient {
     base_url: String,
@@ -225,12 +254,14 @@ impl MyDayClient {
             .collect())
     }
 
-    /// Uploads an encoded image to `myday.io.vn` via multipart POST and returns its short URL.
+    /// Uploads an encoded image to `myday.io.vn` via multipart POST (with optional base image + vector annotations) and returns its short URL.
     pub fn upload_screenshot(
         &self,
         record: &CaptureRecord,
         bytes: &[u8],
         mime_type: &str,
+        base_bytes: Option<&[u8]>,
+        annotations_json: Option<&str>,
     ) -> Result<UploadedScreenshot, SyncError> {
         let file_name = record
             .local_path
@@ -240,7 +271,7 @@ impl MyDayClient {
             .to_string();
 
         let part = reqwest::blocking::multipart::Part::bytes(bytes.to_vec())
-            .file_name(file_name)
+            .file_name(file_name.clone())
             .mime_str(mime_type)?;
 
         let mut form = reqwest::blocking::multipart::Form::new()
@@ -250,6 +281,15 @@ impl MyDayClient {
             .text("width", record.width.to_string())
             .text("height", record.height.to_string());
 
+        if let Some(base) = base_bytes {
+            let base_part = reqwest::blocking::multipart::Part::bytes(base.to_vec())
+                .file_name(format!("base_{file_name}"))
+                .mime_str(mime_type)?;
+            form = form.part("base_file", base_part);
+        }
+        if let Some(ann_json) = annotations_json {
+            form = form.text("annotations_json", ann_json.to_string());
+        }
         if let Some(remote_id) = &record.remote_project_id {
             form = form.text("remote_project_id", remote_id.clone());
         }

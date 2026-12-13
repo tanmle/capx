@@ -25,6 +25,28 @@ pub enum Tool {
     Text,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SelectionHandle {
+    TL,
+    T,
+    TR,
+    R,
+    BR,
+    B,
+    BL,
+    L,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AnnHandle {
+    Start,
+    End,
+    TL,
+    TR,
+    BR,
+    BL,
+}
+
 pub struct CapxOverlayApp {
     frame: CapturedFrame,
     texture: Option<egui::TextureHandle>,
@@ -38,6 +60,9 @@ pub struct CapxOverlayApp {
     // Selection state in logical coordinates
     selection: Option<Rect>,
     selecting_anchor: Option<Point>,
+    resizing_selection_handle: Option<SelectionHandle>,
+    pending_remote_annotations: Option<Vec<Annotation>>,
+    select_full_on_first_frame: bool,
 
     // Drawing state in logical coordinates (with live drag preview)
     drawing_start: Option<Point>,
@@ -45,6 +70,8 @@ pub struct CapxOverlayApp {
     freehand_points: Vec<Point>,
     selected_annotation_idx: Option<usize>,
     drag_last_pos: Option<Point>,
+    resizing_ann_handle: Option<AnnHandle>,
+    ann_before_edit: Option<Annotation>,
 
     // Project switcher UI
     show_project_popup: bool,
@@ -74,11 +101,16 @@ impl CapxOverlayApp {
             beautify: BeautifyConfig::default(),
             selection: None,
             selecting_anchor: None,
+            resizing_selection_handle: None,
+            pending_remote_annotations: None,
+            select_full_on_first_frame: false,
             drawing_start: None,
             drawing_current: None,
             freehand_points: Vec::new(),
             selected_annotation_idx: None,
             drag_last_pos: None,
+            resizing_ann_handle: None,
+            ann_before_edit: None,
             show_project_popup: false,
             project_popup_pos: None,
             new_project_name: String::new(),
@@ -92,11 +124,17 @@ impl CapxOverlayApp {
         }
     }
 
-    pub fn with_preselected_image(frame: CapturedFrame, config: AppConfig, scale: f32) -> Self {
-        let w = frame.image.width() as f32 / scale;
-        let h = frame.image.height() as f32 / scale;
+    pub fn with_remote_bundle(
+        frame: CapturedFrame,
+        config: AppConfig,
+        annotations: Vec<Annotation>,
+    ) -> Self {
         let mut app = Self::new(frame, config);
-        app.selection = Some(Rect::new(0.0, 0.0, w, h));
+        app.select_full_on_first_frame = true;
+        if !annotations.is_empty() {
+            app.pending_remote_annotations = Some(annotations);
+            app.active_tool = Tool::Select;
+        }
         app
     }
 
@@ -192,6 +230,38 @@ impl CapxOverlayApp {
                 Some("Set API token first: capx config set-token <TOKEN>".to_string());
             return;
         };
+        let sel = self.selection.unwrap_or_else(|| {
+            Rect::new(
+                0.0,
+                0.0,
+                self.frame.image.width() as f32 / scale,
+                self.frame.image.height() as f32 / scale,
+            )
+        });
+        let phys_rect = sel.to_physical(scale);
+        let base_cropped = self.frame.crop(phys_rect);
+        let base_bytes_opt = if !self.doc.items().is_empty() {
+            encode_image(&base_cropped, ExportFormat::Webp).ok()
+        } else {
+            None
+        };
+        let offset = Point::new(phys_rect.x, phys_rect.y);
+        let local_phys_anns: Vec<Annotation> = self
+            .doc
+            .items()
+            .iter()
+            .map(|a| {
+                let mut s = scale_annotation(a, scale);
+                s.translate(-offset.x, -offset.y);
+                s
+            })
+            .collect();
+        let anns_json_opt = if !local_phys_anns.is_empty() {
+            serde_json::to_string(&local_phys_anns).ok()
+        } else {
+            None
+        };
+
         match self.render_selected_region(scale).and_then(|img| {
             Ok((
                 img.width(),
@@ -201,9 +271,15 @@ impl CapxOverlayApp {
         }) {
             Ok((w, h, bytes)) => match save_local_capture(&self.config, &bytes, "webp", w, h, None)
             {
-                Ok(rec) => match MyDayClient::new(&self.config.server_url, token)
-                    .and_then(|c| c.upload_screenshot(&rec, &bytes, "image/webp"))
-                {
+                Ok(rec) => match MyDayClient::new(&self.config.server_url, token).and_then(|c| {
+                    c.upload_screenshot(
+                        &rec,
+                        &bytes,
+                        "image/webp",
+                        base_bytes_opt.as_deref(),
+                        anns_json_opt.as_deref(),
+                    )
+                }) {
                     Ok(uploaded) => {
                         let _ = update_capture_urls(
                             &self.config.save_root,
@@ -523,6 +599,16 @@ impl eframe::App for CapxOverlayApp {
             .frame(egui::Frame::NONE)
             .show(ctx, |ui| {
                 let screen_rect = ui.max_rect();
+                if self.select_full_on_first_frame {
+                    self.select_full_on_first_frame = false;
+                    self.selection = Some(Rect::new(0.0, 0.0, screen_rect.width(), screen_rect.height()));
+                }
+                if let Some(remote_anns) = self.pending_remote_annotations.take() {
+                    let inv_scale = if scale > 0.0 { 1.0 / scale } else { 1.0 };
+                    for ann in remote_anns {
+                        self.doc.apply(EditCommand::Add(scale_annotation(&ann, inv_scale)));
+                    }
+                }
                 let painter = ui.painter();
 
                 // 1. Background captured screen
@@ -645,7 +731,7 @@ impl eframe::App for CapxOverlayApp {
                     draw_egui_annotation(painter, &preview, false);
                 }
 
-                // 4. Pointer interaction (selection or annotation)
+                // 4. Pointer interaction (selection handles, new selection, or annotation)
                 let response = ui.interact(screen_rect, ui.id(), egui::Sense::click_and_drag());
                 if let Some(pos) = response.interact_pointer_pos() {
                     let p = Point::new(pos.x, pos.y);
@@ -659,6 +745,21 @@ impl eframe::App for CapxOverlayApp {
                             self.selection = Some(Rect::from_points(anchor, p));
                         } else if response.drag_stopped() {
                             self.selecting_anchor = None;
+                        }
+                    } else if self.resizing_selection_handle.is_some()
+                        || (response.drag_started()
+                            && self.selection.and_then(|s| hit_selection_handle(s, p)).is_some())
+                    {
+                        if response.drag_started() {
+                            self.resizing_selection_handle =
+                                self.selection.and_then(|s| hit_selection_handle(s, p));
+                        } else if response.dragged()
+                            && let (Some(handle), Some(sel)) =
+                                (self.resizing_selection_handle, self.selection)
+                        {
+                            self.selection = Some(resize_selection_by_handle(sel, handle, p));
+                        } else if response.drag_stopped() {
+                            self.resizing_selection_handle = None;
                         }
                     } else {
                         self.handle_annotation_pointer(&response, p);
@@ -759,6 +860,12 @@ impl eframe::App for CapxOverlayApp {
                                 .clicked()
                             {
                                 self.active_tool = tool;
+                                if tool == Tool::Highlight
+                                    && (self.active_color == Color::RED
+                                        || self.active_color == Color::BLACK)
+                                {
+                                    self.active_color = Color::YELLOW;
+                                }
                             }
                         }
 
@@ -1157,29 +1264,56 @@ impl CapxOverlayApp {
                     .doc
                     .items()
                     .iter()
-                    .rposition(|a| a.hit_test(p, 8.0));
+                    .rposition(|a| a.hit_test(p, 10.0));
             }
             if response.drag_started() {
+                if let Some(idx) = self.selected_annotation_idx
+                    && let Some(ann) = self.doc.items().get(idx)
+                    && let Some(handle) = hit_ann_handle(ann, p)
+                {
+                    self.resizing_ann_handle = Some(handle);
+                    self.ann_before_edit = Some(ann.clone());
+                    self.drag_last_pos = Some(p);
+                    return;
+                }
                 self.selected_annotation_idx = self
                     .doc
                     .items()
                     .iter()
-                    .rposition(|a| a.hit_test(p, 8.0));
+                    .rposition(|a| a.hit_test(p, 10.0));
+                if let Some(idx) = self.selected_annotation_idx
+                    && let Some(ann) = self.doc.items().get(idx)
+                {
+                    self.ann_before_edit = Some(ann.clone());
+                }
                 self.drag_last_pos = Some(p);
-            } else if response.dragged()
-                && let (Some(idx), Some(last)) = (self.selected_annotation_idx, self.drag_last_pos)
-                && let Some(item) = self.doc.items().get(idx)
-            {
-                let dx = p.x - last.x;
-                let dy = p.y - last.y;
-                self.doc.apply(EditCommand::Move {
-                    id: item.id,
-                    dx,
-                    dy,
-                });
-                self.drag_last_pos = Some(p);
+            } else if response.dragged() {
+                if let (Some(idx), Some(handle)) =
+                    (self.selected_annotation_idx, self.resizing_ann_handle)
+                    && let Some(ann) = self.doc.items().get(idx).cloned()
+                {
+                    let updated = apply_ann_handle_drag(ann, handle, p);
+                    self.doc.apply(EditCommand::Update {
+                        before: self.doc.items()[idx].clone(),
+                        after: updated,
+                    });
+                } else if let (Some(idx), Some(last)) =
+                    (self.selected_annotation_idx, self.drag_last_pos)
+                    && let Some(item) = self.doc.items().get(idx)
+                {
+                    let dx = p.x - last.x;
+                    let dy = p.y - last.y;
+                    self.doc.apply(EditCommand::Move {
+                        id: item.id,
+                        dx,
+                        dy,
+                    });
+                    self.drag_last_pos = Some(p);
+                }
             } else if response.drag_stopped() {
                 self.drag_last_pos = None;
+                self.resizing_ann_handle = None;
+                self.ann_before_edit = None;
             }
             return;
         }
@@ -1334,8 +1468,8 @@ fn draw_egui_annotation(painter: &egui::Painter, ann: &Annotation, is_selected: 
             );
             painter.rect_filled(
                 r,
-                0.0,
-                egui::Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), 80),
+                4.0,
+                egui::Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), 115),
             );
         }
         AnnotationKind::Blur { rect, .. } => {
@@ -1423,5 +1557,125 @@ fn draw_egui_annotation(painter: &egui::Painter, ann: &Annotation, is_selected: 
             egui::Stroke::new(1.0_f32, egui::Color32::LIGHT_BLUE),
             egui::StrokeKind::Outside,
         );
+
+        let handle_pts: Vec<egui::Pos2> = match &ann.kind {
+            AnnotationKind::Arrow { start, end } | AnnotationKind::Line { start, end } => {
+                vec![egui::pos2(start.x, start.y), egui::pos2(end.x, end.y)]
+            }
+            _ => vec![
+                egui::pos2(b.x, b.y),
+                egui::pos2(b.right(), b.y),
+                egui::pos2(b.right(), b.bottom()),
+                egui::pos2(b.x, b.bottom()),
+            ],
+        };
+        for hp in handle_pts {
+            painter.circle_filled(hp, 4.5, egui::Color32::WHITE);
+            painter.circle_stroke(
+                hp,
+                4.5,
+                egui::Stroke::new(1.5_f32, egui::Color32::from_rgb(37, 99, 235)),
+            );
+        }
     }
+}
+
+fn hit_selection_handle(sel: Rect, p: Point) -> Option<SelectionHandle> {
+    let handles = [
+        (SelectionHandle::TL, Point::new(sel.x, sel.y)),
+        (SelectionHandle::T, Point::new(sel.x + sel.width * 0.5, sel.y)),
+        (SelectionHandle::TR, Point::new(sel.right(), sel.y)),
+        (SelectionHandle::R, Point::new(sel.right(), sel.y + sel.height * 0.5)),
+        (SelectionHandle::BR, Point::new(sel.right(), sel.bottom())),
+        (SelectionHandle::B, Point::new(sel.x + sel.width * 0.5, sel.bottom())),
+        (SelectionHandle::BL, Point::new(sel.x, sel.bottom())),
+        (SelectionHandle::L, Point::new(sel.x, sel.y + sel.height * 0.5)),
+    ];
+    handles
+        .into_iter()
+        .find(|(_, hp)| p.distance_to(*hp) <= 10.0)
+        .map(|(h, _)| h)
+}
+
+fn resize_selection_by_handle(sel: Rect, handle: SelectionHandle, p: Point) -> Rect {
+    let (mut l, mut t, mut r, mut b) = (sel.x, sel.y, sel.right(), sel.bottom());
+    match handle {
+        SelectionHandle::TL => {
+            l = p.x;
+            t = p.y;
+        }
+        SelectionHandle::T => t = p.y,
+        SelectionHandle::TR => {
+            r = p.x;
+            t = p.y;
+        }
+        SelectionHandle::R => r = p.x,
+        SelectionHandle::BR => {
+            r = p.x;
+            b = p.y;
+        }
+        SelectionHandle::B => b = p.y,
+        SelectionHandle::BL => {
+            l = p.x;
+            b = p.y;
+        }
+        SelectionHandle::L => l = p.x,
+    }
+    Rect::from_points(Point::new(l, t), Point::new(r, b))
+}
+
+fn hit_ann_handle(ann: &Annotation, p: Point) -> Option<AnnHandle> {
+    let b = ann.bounding_box();
+    let candidates: Vec<(AnnHandle, Point)> = match &ann.kind {
+        AnnotationKind::Arrow { start, end } | AnnotationKind::Line { start, end } => {
+            vec![(AnnHandle::Start, *start), (AnnHandle::End, *end)]
+        }
+        _ => vec![
+            (AnnHandle::TL, Point::new(b.x, b.y)),
+            (AnnHandle::TR, Point::new(b.right(), b.y)),
+            (AnnHandle::BR, Point::new(b.right(), b.bottom())),
+            (AnnHandle::BL, Point::new(b.x, b.bottom())),
+        ],
+    };
+    candidates
+        .into_iter()
+        .find(|(_, hp)| p.distance_to(*hp) <= 10.0)
+        .map(|(h, _)| h)
+}
+
+fn apply_ann_handle_drag(mut ann: Annotation, handle: AnnHandle, p: Point) -> Annotation {
+    match &mut ann.kind {
+        AnnotationKind::Arrow { start, end } | AnnotationKind::Line { start, end } => match handle {
+            AnnHandle::Start => *start = p,
+            AnnHandle::End => *end = p,
+            _ => {}
+        },
+        AnnotationKind::Rect { rect, .. }
+        | AnnotationKind::Ellipse { rect, .. }
+        | AnnotationKind::Highlight { rect }
+        | AnnotationKind::Blur { rect, .. }
+        | AnnotationKind::Pixelate { rect, .. } => {
+            let anchor = match handle {
+                AnnHandle::TL => Point::new(rect.right(), rect.bottom()),
+                AnnHandle::TR => Point::new(rect.x, rect.bottom()),
+                AnnHandle::BR => Point::new(rect.x, rect.y),
+                AnnHandle::BL => Point::new(rect.right(), rect.y),
+                _ => Point::new(rect.x, rect.y),
+            };
+            *rect = Rect::from_points(anchor, p);
+        }
+        AnnotationKind::StepCounter { center, radius, .. } => {
+            *radius = center.distance_to(p).clamp(10.0, 48.0);
+        }
+        AnnotationKind::Text {
+            position,
+            font_size,
+            ..
+        } => {
+            let dist = (p.y - position.y).abs().max(12.0);
+            *font_size = (dist * 0.7).clamp(12.0, 72.0);
+        }
+        AnnotationKind::Freehand { .. } => {}
+    }
+    ann
 }

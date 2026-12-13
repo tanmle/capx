@@ -264,9 +264,9 @@ fn draw_annotation(pixmap: &mut Pixmap, ann: &Annotation, offset: Point) {
                     ann.style.color.r,
                     ann.style.color.g,
                     ann.style.color.b,
-                    90,
+                    160,
                 ));
-                hi_paint.blend_mode = tiny_skia::BlendMode::SourceOver;
+                hi_paint.blend_mode = tiny_skia::BlendMode::Multiply;
                 let path = PathBuilder::from_rect(sk_rect);
                 pixmap.fill_path(&path, &hi_paint, FillRule::Winding, Transform::identity(), None);
             }

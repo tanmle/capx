@@ -479,6 +479,7 @@ dependencies = [
  "global-hotkey",
  "image",
  "reqwest",
+ "serde_json",
  "tracing",
  "tracing-subscriber",
  "tray-icon",

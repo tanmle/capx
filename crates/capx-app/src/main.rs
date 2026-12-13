@@ -6,7 +6,7 @@ mod tray;
 
 use arboard::Clipboard;
 use capx_capture::{CapturedFrame, MonitorInfo, capture_primary_monitor};
-use capx_sync::{AppConfig, MyDayClient, load_recent_captures, updater};
+use capx_sync::{AppConfig, MyDayClient, fetch_screenshot_bundle, load_recent_captures, updater};
 use clap::{Parser, Subcommand};
 use eframe::egui;
 
@@ -281,7 +281,16 @@ fn run_overlay(cfg: AppConfig) -> anyhow::Result<()> {
 }
 
 fn open_remote_image(uri: &str, cfg: AppConfig) -> anyhow::Result<()> {
-    let raw_url = extract_raw_url(uri)?;
+    let (code_opt, fallback_raw) = extract_code_and_raw(uri)?;
+    let (raw_url, initial_annotations) = if let Some(code) = &code_opt {
+        match fetch_screenshot_bundle(&cfg.server_url, code) {
+            Ok(bundle) => (bundle.base_url, bundle.annotations),
+            Err(_) => (fallback_raw, Vec::new()),
+        }
+    } else {
+        (fallback_raw, Vec::new())
+    };
+
     let bytes = reqwest::blocking::get(&raw_url)?.error_for_status()?.bytes()?;
     let rgba = image::load_from_memory(&bytes)?.to_rgba8();
     let (w, h) = rgba.dimensions();
@@ -301,7 +310,7 @@ fn open_remote_image(uri: &str, cfg: AppConfig) -> anyhow::Result<()> {
     };
 
     let win_w = (w as f32).clamp(640.0, 1400.0);
-    let win_h = (h as f32 + 80.0).clamp(420.0, 900.0);
+    let win_h = (h as f32 + 90.0).clamp(420.0, 900.0);
     let options = eframe::NativeOptions {
         renderer: eframe::Renderer::Wgpu,
         viewport: egui::ViewportBuilder::default()
@@ -314,8 +323,7 @@ fn open_remote_image(uri: &str, cfg: AppConfig) -> anyhow::Result<()> {
         "CapX Editor",
         options,
         Box::new(|cc| {
-            let scale = cc.egui_ctx.pixels_per_point();
-            let mut app = CapxOverlayApp::with_preselected_image(frame, cfg, scale);
+            let mut app = CapxOverlayApp::with_remote_bundle(frame, cfg, initial_annotations);
             app.ensure_texture(&cc.egui_ctx);
             Ok(Box::new(app))
         }),
@@ -323,19 +331,24 @@ fn open_remote_image(uri: &str, cfg: AppConfig) -> anyhow::Result<()> {
     .map_err(|e| anyhow::anyhow!("editor error: {e}"))
 }
 
-fn extract_raw_url(uri: &str) -> anyhow::Result<String> {
+fn extract_code_and_raw(uri: &str) -> anyhow::Result<(Option<String>, String)> {
     if uri.starts_with("http://") || uri.starts_with("https://") {
-        return Ok(uri.to_string());
+        return Ok((None, uri.to_string()));
     }
     let query = uri.split_once('?').map(|(_, q)| q).unwrap_or("");
+    let mut code = None;
+    let mut raw = None;
     for pair in query.split('&') {
-        if let Some((k, v)) = pair.split_once('=')
-            && k == "raw"
-        {
-            return Ok(percent_decode(v));
+        if let Some((k, v)) = pair.split_once('=') {
+            if k == "code" {
+                code = Some(percent_decode(v));
+            } else if k == "raw" {
+                raw = Some(percent_decode(v));
+            }
         }
     }
-    anyhow::bail!("Missing raw image URL in capx:// URI: {uri}")
+    let raw_url = raw.ok_or_else(|| anyhow::anyhow!("Missing raw image URL in capx:// URI: {uri}"))?;
+    Ok((code, raw_url))
 }
 
 fn percent_decode(input: &str) -> String {
