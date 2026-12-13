@@ -6,7 +6,7 @@ use capx_core::{
     Annotation, AnnotationDocument, AnnotationKind, Color, EditCommand, Point, Rect, StrokeStyle,
 };
 use capx_render::{BeautifyConfig, ExportFormat, encode_image, render_composite};
-use capx_sync::{AppConfig, MyDayClient, save_local_capture};
+use capx_sync::{AppConfig, MyDayClient, save_local_capture, update_capture_urls};
 use eframe::egui;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -20,6 +20,7 @@ pub enum Tool {
     Blur,
     Pixelate,
     StepCounter,
+    Text,
 }
 
 pub struct CapxOverlayApp {
@@ -45,6 +46,9 @@ pub struct CapxOverlayApp {
     // Project switcher UI
     show_project_popup: bool,
     new_project_name: String,
+    // Text tool inline input
+    pending_text_pos: Option<Point>,
+    pending_text_buf: String,
     status_message: Option<String>,
 }
 
@@ -67,6 +71,8 @@ impl CapxOverlayApp {
             drag_last_pos: None,
             show_project_popup: false,
             new_project_name: String::new(),
+            pending_text_pos: None,
+            pending_text_buf: String::new(),
             status_message: None,
         }
     }
@@ -160,6 +166,13 @@ impl CapxOverlayApp {
                     .and_then(|c| c.upload_screenshot(&rec, &bytes, "image/webp"))
                 {
                     Ok(uploaded) => {
+                        let _ = update_capture_urls(
+                            &self.config.save_root,
+                            rec.id,
+                            &uploaded.id,
+                            &uploaded.share_url,
+                            &uploaded.raw_url,
+                        );
                         if let Ok(mut cb) = Clipboard::new() {
                             let _ = cb.set_text(uploaded.share_url.clone());
                         }
@@ -326,6 +339,7 @@ impl eframe::App for CapxOverlayApp {
                             (Tool::Blur, "Blur"),
                             (Tool::Pixelate, "Pixel"),
                             (Tool::StepCounter, "123"),
+                            (Tool::Text, "Text"),
                         ] {
                             if ui.selectable_label(self.active_tool == tool, label).clicked() {
                                 self.active_tool = tool;
@@ -398,6 +412,41 @@ impl eframe::App for CapxOverlayApp {
                     });
                 });
         }
+
+        if let Some(pos) = self.pending_text_pos {
+            egui::Window::new("Add Text")
+                .title_bar(false)
+                .resizable(false)
+                .fixed_pos(egui::pos2(pos.x, pos.y))
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        let resp = ui.text_edit_singleline(&mut self.pending_text_buf);
+                        resp.request_focus();
+                        let enter_pressed = ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        if (ui.button("OK").clicked() || enter_pressed)
+                            && !self.pending_text_buf.trim().is_empty()
+                        {
+                            let content = std::mem::take(&mut self.pending_text_buf);
+                            self.doc.apply(EditCommand::Add(Annotation::new(
+                                AnnotationKind::Text {
+                                    position: pos,
+                                    content,
+                                    font_size: 20.0,
+                                },
+                                StrokeStyle {
+                                    color: self.active_color,
+                                    width: self.stroke_width,
+                                },
+                            )));
+                            self.pending_text_pos = None;
+                        }
+                        if ui.button("Cancel").clicked() {
+                            self.pending_text_buf.clear();
+                            self.pending_text_pos = None;
+                        }
+                    });
+                });
+        }
     }
 }
 
@@ -447,6 +496,12 @@ impl CapxOverlayApp {
             return;
         }
 
+        if self.active_tool == Tool::Text && response.clicked() {
+            self.pending_text_pos = Some(p);
+            self.pending_text_buf.clear();
+            return;
+        }
+
         if response.drag_started() {
             self.drawing_start = Some(p);
             if self.active_tool == Tool::Freehand {
@@ -471,7 +526,7 @@ impl CapxOverlayApp {
                 Tool::Freehand => Some(AnnotationKind::Freehand {
                     points: std::mem::take(&mut self.freehand_points),
                 }),
-                Tool::Select | Tool::StepCounter => None,
+                Tool::Select | Tool::StepCounter | Tool::Text => None,
             };
             if let Some(k) = kind {
                 self.doc.apply(EditCommand::Add(Annotation::new(k, style)));
@@ -577,7 +632,19 @@ fn draw_egui_annotation(painter: &egui::Painter, ann: &Annotation, is_selected: 
                 egui::Color32::WHITE,
             );
         }
-        AnnotationKind::Text { .. } => {}
+        AnnotationKind::Text {
+            position,
+            content,
+            font_size,
+        } => {
+            painter.text(
+                egui::pos2(position.x, position.y),
+                egui::Align2::LEFT_TOP,
+                content,
+                egui::FontId::proportional(*font_size),
+                c,
+            );
+        }
     }
 
     if is_selected {

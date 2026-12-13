@@ -134,6 +134,27 @@ pub fn load_recent_captures(save_root: &Path, limit: usize) -> Vec<CaptureRecord
     items
 }
 
+pub fn update_capture_urls(
+    save_root: &Path,
+    local_id: Uuid,
+    remote_id: &str,
+    share_url: &str,
+    raw_url: &str,
+) -> Result<(), SyncError> {
+    let manifest_path = save_root.join("captures_manifest.json");
+    let mut list: Vec<CaptureRecord> = fs::read_to_string(&manifest_path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+    if let Some(item) = list.iter_mut().find(|r| r.id == local_id) {
+        item.remote_screenshot_id = Some(remote_id.to_string());
+        item.share_url = Some(share_url.to_string());
+        item.raw_url = Some(raw_url.to_string());
+        fs::write(manifest_path, serde_json::to_string_pretty(&list)?)?;
+    }
+    Ok(())
+}
+
 fn append_manifest(manifest_path: &Path, record: &CaptureRecord) -> Result<(), SyncError> {
     if let Some(parent) = manifest_path.parent() {
         fs::create_dir_all(parent)?;

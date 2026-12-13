@@ -1,5 +1,7 @@
 use std::io::Cursor;
+use std::path::Path;
 
+use ab_glyph::{Font, FontArc, PxScale, ScaleFont};
 use capx_core::{Annotation, AnnotationKind, Color, Point, Rect};
 use image::{ImageFormat, RgbaImage};
 use thiserror::Error;
@@ -87,6 +89,47 @@ pub fn render_composite(
 
     let mut result = RgbaImage::from_raw(width, height, pixmap.take())
         .ok_or(RenderError::InvalidDimensions(width, height))?;
+
+    // Pass 3: Render Text & StepCounter labels with system font via ab_glyph.
+    if let Some(font) = load_system_font() {
+        for ann in annotations {
+            match &ann.kind {
+                AnnotationKind::Text {
+                    position,
+                    content,
+                    font_size,
+                } => {
+                    draw_text(
+                        &mut result,
+                        &font,
+                        content,
+                        position.x - crop_offset.x,
+                        position.y - crop_offset.y,
+                        *font_size,
+                        ann.style.color,
+                    );
+                }
+                AnnotationKind::StepCounter {
+                    center,
+                    number,
+                    radius,
+                } => {
+                    let label = number.to_string();
+                    let font_size = (*radius * 1.15).max(12.0);
+                    draw_text(
+                        &mut result,
+                        &font,
+                        &label,
+                        center.x - crop_offset.x - (font_size * 0.3 * label.len() as f32),
+                        center.y - crop_offset.y - (font_size * 0.55),
+                        font_size,
+                        Color::WHITE,
+                    );
+                }
+                _ => {}
+            }
+        }
+    }
 
     if beautify.enabled {
         result = apply_beautify(&result, beautify)?;
@@ -319,6 +362,61 @@ fn apply_beautify(img: &RgbaImage, cfg: &BeautifyConfig) -> Result<RgbaImage, Re
 
 fn lerp(a: u8, b: u8, t: f32) -> u8 {
     ((a as f32) + ((b as f32) - (a as f32)) * t).round().clamp(0.0, 255.0) as u8
+}
+
+fn load_system_font() -> Option<FontArc> {
+    let candidates = [
+        r"C:\Windows\Fonts\segoeui.ttf",
+        r"C:\Windows\Fonts\arial.ttf",
+        "/System/Library/Fonts/SFNS.ttf",
+        "/System/Library/Fonts/Supplemental/Arial.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+    ];
+    for path in candidates {
+        if Path::new(path).exists()
+            && let Ok(bytes) = std::fs::read(path)
+            && let Ok(font) = FontArc::try_from_vec(bytes)
+        {
+            return Some(font);
+        }
+    }
+    None
+}
+
+fn draw_text(
+    img: &mut RgbaImage,
+    font: &FontArc,
+    text: &str,
+    x: f32,
+    y: f32,
+    font_size: f32,
+    color: Color,
+) {
+    let scale = PxScale::from(font_size.max(8.0));
+    let scaled = font.as_scaled(scale);
+    let mut cursor_x = x;
+    let baseline_y = y + scaled.ascent();
+
+    for ch in text.chars() {
+        let glyph_id = scaled.glyph_id(ch);
+        let glyph = glyph_id.with_scale_and_position(scale, ab_glyph::point(cursor_x, baseline_y));
+        if let Some(outlined) = font.outline_glyph(glyph) {
+            let bounds = outlined.px_bounds();
+            outlined.draw(|gx, gy, coverage| {
+                let px = bounds.min.x as i32 + gx as i32;
+                let py = bounds.min.y as i32 + gy as i32;
+                if px >= 0 && py >= 0 && (px as u32) < img.width() && (py as u32) < img.height() {
+                    let alpha = (coverage * (color.a as f32 / 255.0)).clamp(0.0, 1.0);
+                    let dst = img.get_pixel(px as u32, py as u32);
+                    let r = ((color.r as f32 * alpha) + (dst[0] as f32 * (1.0 - alpha))) as u8;
+                    let g = ((color.g as f32 * alpha) + (dst[1] as f32 * (1.0 - alpha))) as u8;
+                    let b = ((color.b as f32 * alpha) + (dst[2] as f32 * (1.0 - alpha))) as u8;
+                    img.put_pixel(px as u32, py as u32, image::Rgba([r, g, b, 255]));
+                }
+            });
+        }
+        cursor_x += scaled.h_advance(glyph_id);
+    }
 }
 
 #[cfg(test)]

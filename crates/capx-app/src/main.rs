@@ -1,4 +1,5 @@
 mod overlay;
+mod tray;
 
 use arboard::Clipboard;
 use capx_capture::capture_primary_monitor;
@@ -19,6 +20,8 @@ struct Cli {
 enum Commands {
     /// Capture screen and open interactive annotation overlay (default)
     Capture,
+    /// Run background System Tray / Menu Bar daemon with global hotkeys
+    Tray,
     /// Manage hybrid local & remote projects
     Projects {
         #[command(subcommand)]
@@ -67,6 +70,7 @@ fn main() -> anyhow::Result<()> {
 
     match cli.command.unwrap_or(Commands::Capture) {
         Commands::Capture => run_overlay(cfg)?,
+        Commands::Tray => tray::run_tray_daemon()?,
         Commands::Projects { action } => match action {
             ProjectAction::List => {
                 for p in &cfg.registry.projects {

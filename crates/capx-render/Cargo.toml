@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+ab_glyph.workspace = true
 capx-core = { path = "../capx-core" }
 image.workspace = true
 thiserror.workspace = true
