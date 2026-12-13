@@ -845,11 +845,10 @@ impl eframe::App for CapxOverlayApp {
                             self.show_project_popup = !self.show_project_popup;
                             if self.show_project_popup {
                                 let btn_rect = proj_resp.rect;
-                                let pop_w = 260.0_f32;
-                                let pop_h = 210.0_f32;
-                                let px = btn_rect
-                                    .left()
-                                    .clamp(8.0, (screen_size.x - pop_w - 8.0).max(8.0));
+                                let pop_w = 276.0_f32;
+                                let pop_h = 240.0_f32;
+                                let max_x = (v_x - pop_w - 8.0).max(8.0);
+                                let px = (btn_rect.left() - 20.0).clamp(8.0, max_x);
                                 let py = if btn_rect.top() - pop_h - 10.0 >= 8.0 {
                                     btn_rect.top() - pop_h - 8.0
                                 } else {
@@ -967,53 +966,87 @@ impl eframe::App for CapxOverlayApp {
                 .frame(glass_frame())
                 .fixed_pos(pop_pos)
                 .show(ctx, |ui| {
-                    ui.set_min_width(240.0);
+                    ui.set_width(256.0);
+                    ui.visuals_mut().extreme_bg_color = egui::Color32::from_rgb(30, 41, 59);
+                    ui.visuals_mut().widgets.inactive.bg_stroke =
+                        egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(71, 85, 105));
+
                     ui.horizontal(|ui| {
                         ui.label(
-                            egui::RichText::new("Project")
+                            egui::RichText::new("Switch Project")
                                 .strong()
-                                .size(13.0)
+                                .size(13.5)
                                 .color(egui::Color32::WHITE),
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if dark_pill_btn(ui, "✕", false).clicked() {
+                            if vec_icon_btn(ui, VecIcon::Close, false).clicked() {
                                 self.show_project_popup = false;
                             }
                         });
                     });
+                    ui.add_space(4.0);
                     ui.separator();
+                    ui.add_space(4.0);
 
-                    let slugs: Vec<(String, String)> = self
+                    let projects: Vec<(String, String, bool)> = self
                         .config
                         .registry
                         .projects
                         .iter()
-                        .map(|p| (p.slug.clone(), p.name.clone()))
+                        .map(|p| (p.slug.clone(), p.name.clone(), p.remote_project_id.is_some()))
                         .collect();
 
-                    egui::ScrollArea::vertical().max_height(150.0).show(ui, |ui| {
-                        for (slug, name) in slugs {
+                    egui::ScrollArea::vertical().max_height(155.0).show(ui, |ui| {
+                        ui.style_mut().spacing.item_spacing = egui::vec2(4.0, 4.0);
+                        for (slug, name, is_remote) in projects {
                             let is_active = self.config.registry.active_slug == slug;
-                            let label = if is_active {
-                                format!("✓ {name}")
-                            } else {
-                                format!("  {name}")
-                            };
-                            let btn = egui::Button::new(
-                                egui::RichText::new(label).color(if is_active {
-                                    egui::Color32::WHITE
-                                } else {
-                                    egui::Color32::from_rgb(226, 232, 240)
-                                }),
-                            )
-                            .min_size(egui::vec2(228.0, 28.0))
-                            .fill(if is_active {
+                            let (row_rect, row_resp) = ui.allocate_exact_size(
+                                egui::vec2(248.0, 30.0),
+                                egui::Sense::click(),
+                            );
+                            let bg = if is_active {
                                 egui::Color32::from_rgb(37, 99, 235)
+                            } else if row_resp.hovered() {
+                                egui::Color32::from_rgb(51, 65, 85)
                             } else {
                                 egui::Color32::from_rgb(30, 41, 59)
-                            })
-                            .corner_radius(6.0);
-                            if ui.add(btn).clicked() {
+                            };
+                            ui.painter().rect_filled(row_rect, 7.0, bg);
+
+                            // Crisp active dot indicator (no Unicode tofu box!)
+                            let dot_pos = egui::pos2(row_rect.left() + 14.0, row_rect.center().y);
+                            if is_active {
+                                ui.painter().circle_filled(dot_pos, 4.0, egui::Color32::from_rgb(134, 239, 172));
+                            } else {
+                                ui.painter().circle_stroke(
+                                    dot_pos,
+                                    3.5,
+                                    egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(100, 116, 139)),
+                                );
+                            }
+
+                            ui.painter().text(
+                                egui::pos2(row_rect.left() + 26.0, row_rect.center().y),
+                                egui::Align2::LEFT_CENTER,
+                                &name,
+                                egui::FontId::proportional(13.0),
+                                egui::Color32::WHITE,
+                            );
+
+                            let tag = if is_remote { "Cloud" } else { "Local" };
+                            ui.painter().text(
+                                egui::pos2(row_rect.right() - 10.0, row_rect.center().y),
+                                egui::Align2::RIGHT_CENTER,
+                                tag,
+                                egui::FontId::proportional(10.5),
+                                if is_active {
+                                    egui::Color32::from_rgb(191, 219, 254)
+                                } else {
+                                    egui::Color32::from_rgb(148, 163, 184)
+                                },
+                            );
+
+                            if row_resp.clicked() {
                                 self.config.registry.set_active(&slug);
                                 let _ = self.config.save(&AppConfig::default_config_path());
                                 self.show_project_popup = false;
@@ -1021,17 +1054,27 @@ impl eframe::App for CapxOverlayApp {
                         }
                     });
 
+                    ui.add_space(4.0);
                     ui.separator();
+                    ui.add_space(4.0);
                     ui.horizontal(|ui| {
                         let edit = egui::TextEdit::singleline(&mut self.new_project_name)
-                            .hint_text("New project name...")
-                            .desired_width(155.0)
+                            .hint_text(
+                                egui::RichText::new("New project...")
+                                    .color(egui::Color32::from_rgb(148, 163, 184)),
+                            )
+                            .desired_width(170.0)
+                            .margin(egui::Margin::symmetric(8, 6))
                             .text_color(egui::Color32::WHITE);
                         let resp = ui.add(edit);
                         let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                         let create_btn = egui::Button::new(
-                            egui::RichText::new("+ Create").color(egui::Color32::WHITE),
+                            egui::RichText::new("+ Create")
+                                .size(12.5)
+                                .strong()
+                                .color(egui::Color32::WHITE),
                         )
+                        .min_size(egui::vec2(68.0, 28.0))
                         .fill(egui::Color32::from_rgb(16, 185, 129))
                         .corner_radius(6.0);
                         if (ui.add(create_btn).clicked() || enter)
