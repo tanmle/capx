@@ -1,0 +1,204 @@
+name: Release CapX
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release version (e.g. 0.2.0 or v0.2.0). Leave empty to use Cargo.toml version.'
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  meta:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.resolve.outputs.tag }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve release tag
+        id: resolve
+        shell: pwsh
+        run: |
+          $ref = "${{ github.ref }}"
+          $inputVer = "${{ inputs.version }}".Trim()
+          if ($ref.StartsWith("refs/tags/")) {
+            $tag = "${{ github.ref_name }}"
+          } elseif ($inputVer -ne "") {
+            $tag = if ($inputVer.StartsWith("v")) { $inputVer } else { "v$inputVer" }
+          } else {
+            $cargoToml = Get-Content "Cargo.toml" -Raw
+            if ($cargoToml -match 'version\s*=\s*"([^"]+)"') {
+              $tag = "v$($Matches[1])"
+            } else {
+              $tag = "v0.1.0"
+            }
+          }
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build Windows release binary
+        run: cargo build --release -p capx-app
+
+      - name: Prepare Windows artifact & checksum
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item "target/release/capx.exe" "dist/CapX-windows-x64-portable.exe"
+          $hash = (Get-FileHash "dist/CapX-windows-x64-portable.exe" -Algorithm SHA256).Hash.ToLower()
+          $hash | Out-File -FilePath "dist/windows.sha256" -Encoding ascii -NoNewline
+
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: capx-windows
+          path: dist/*
+
+  build-macos:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust stable (Apple Silicon + Intel)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build macOS universal binary
+        run: |
+          cargo build --release -p capx-app --target aarch64-apple-darwin
+          cargo build --release -p capx-app --target x86_64-apple-darwin
+          mkdir -p dist
+          lipo -create \
+            target/aarch64-apple-darwin/release/capx \
+            target/x86_64-apple-darwin/release/capx \
+            -output dist/CapX-macos-universal
+          chmod +x dist/CapX-macos-universal
+          shasum -a 256 dist/CapX-macos-universal | awk '{print $1}' | tr -d '\n' > dist/macos.sha256
+
+      - name: Upload macOS artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: capx-macos
+          path: dist/*
+
+  release:
+    needs: [meta, build-windows, build-macos]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Download Windows artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: capx-windows
+          path: release-assets
+
+      - name: Download macOS artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: capx-macos
+          path: release-assets
+
+      - name: Generate release notes & latest.json
+        shell: pwsh
+        run: |
+          $tag = "${{ needs.meta.outputs.tag }}"
+          $allTags = @(git tag --sort=-v:refname | Where-Object { $_ -and $_ -ne $tag })
+          $prevTag = if ($allTags.Count -gt 0) { $allTags[0] } else { "" }
+
+          $range = if ($prevTag) { "$prevTag..HEAD" } else { "HEAD" }
+          $commits = @(git log $range --no-merges --pretty=format:"%s (%h)")
+
+          $feats = @()
+          $fixes = @()
+          $others = @()
+          foreach ($c in $commits) {
+            if ($c -match '^feat(\([^)]+\))?:\s*(.+)$') {
+              $feats += "- $($Matches[2])"
+            } elseif ($c -match '^fix(\([^)]+\))?:\s*(.+)$') {
+              $fixes += "- $($Matches[2])"
+            } else {
+              $others += "- $c"
+            }
+          }
+
+          $lines = @("## What's Changed", "")
+          if ($feats.Count -gt 0) {
+            $lines += "### 🚀 Features"
+            $lines += $feats
+            $lines += ""
+          }
+          if ($fixes.Count -gt 0) {
+            $lines += "### 🐛 Bug Fixes"
+            $lines += $fixes
+            $lines += ""
+          }
+          if ($others.Count -gt 0) {
+            $lines += "### 🔧 Other Changes"
+            $lines += $others
+            $lines += ""
+          }
+          if ($prevTag) {
+            $lines += "**Full Changelog**: ${{ github.server_url }}/${{ github.repository }}/compare/$prevTag...$tag"
+          }
+          $notes = $lines -join "`n"
+          $notes | Out-File -FilePath "release_notes.md" -Encoding utf8
+
+          $winSha = (Get-Content "release-assets/windows.sha256" -Raw).Trim()
+          $macSha = (Get-Content "release-assets/macos.sha256" -Raw).Trim()
+          $pubDate = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+          $baseDl = "${{ github.server_url }}/${{ github.repository }}/releases/download/$tag"
+
+          $manifest = [ordered]@{
+            version = $tag
+            notes = $notes
+            pub_date = $pubDate
+            platforms = [ordered]@{
+              "windows-x86_64" = [ordered]@{
+                url = "$baseDl/CapX-windows-x64-portable.exe"
+                sha256 = $winSha
+              }
+              "macos-universal" = [ordered]@{
+                url = "$baseDl/CapX-macos-universal"
+                sha256 = $macSha
+              }
+            }
+          }
+          $manifest | ConvertTo-Json -Depth 5 | Out-File -FilePath "release-assets/latest.json" -Encoding utf8
+          Remove-Item "release-assets/windows.sha256", "release-assets/macos.sha256" -Force
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.meta.outputs.tag }}
+          name: CapX ${{ needs.meta.outputs.tag }}
+          body_path: release_notes.md
+          files: release-assets/*

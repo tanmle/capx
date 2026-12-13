@@ -9,8 +9,10 @@ use tray_icon::{Icon, TrayIconBuilder};
 pub fn run_tray_daemon() -> anyhow::Result<()> {
     let menu = Menu::new();
     let capture_item = MenuItem::new("Capture Now (Alt+Shift+A)", true, None);
+    let update_item = MenuItem::new("Check for Updates", true, None);
     let quit_item = MenuItem::new("Quit CapX", true, None);
     menu.append(&capture_item)?;
+    menu.append(&update_item)?;
     menu.append(&quit_item)?;
 
     let icon = build_tray_icon()?;
@@ -36,6 +38,8 @@ pub fn run_tray_daemon() -> anyhow::Result<()> {
         if let Ok(event) = menu_rx.try_recv() {
             if event.id == capture_item.id() {
                 spawn_capture_process();
+            } else if event.id == update_item.id() {
+                spawn_subcommand("update");
             } else if event.id == quit_item.id() {
                 break;
             }
@@ -55,8 +59,12 @@ pub fn run_tray_daemon() -> anyhow::Result<()> {
 }
 
 fn spawn_capture_process() {
+    spawn_subcommand("capture");
+}
+
+fn spawn_subcommand(arg: &str) {
     if let Ok(exe) = std::env::current_exe() {
-        let _ = Command::new(exe).arg("capture").spawn();
+        let _ = Command::new(exe).arg(arg).spawn();
     }
 }
 

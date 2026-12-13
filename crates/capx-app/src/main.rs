@@ -3,7 +3,7 @@ mod tray;
 
 use arboard::Clipboard;
 use capx_capture::capture_primary_monitor;
-use capx_sync::{AppConfig, MyDayClient, load_recent_captures};
+use capx_sync::{AppConfig, MyDayClient, load_recent_captures, updater};
 use clap::{Parser, Subcommand};
 use eframe::egui;
 
@@ -41,6 +41,11 @@ enum Commands {
     RegenerateUrl {
         /// Remote screenshot ID returned by myday.io.vn
         screenshot_id: String,
+    },
+    /// Check for and install updates from GitHub Releases
+    Update {
+        #[arg(long)]
+        check: bool,
     },
 }
 
@@ -164,6 +169,26 @@ fn main() -> anyhow::Result<()> {
             }
             println!("Regenerated URL (copied): {}", updated.share_url);
             println!("Raw image URL: {}", updated.raw_url);
+        }
+        Commands::Update { check } => {
+            let current = env!("CARGO_PKG_VERSION");
+            println!("Current version: v{current}");
+            match updater::check_for_update(current)? {
+                None => println!("CapX is already up to date."),
+                Some(avail) => {
+                    println!("New version available: {}", avail.version);
+                    if !avail.notes.is_empty() {
+                        println!("\n{}\n", avail.notes);
+                    }
+                    if check {
+                        println!("Run `capx update` to install.");
+                    } else {
+                        println!("Downloading {}...", avail.url);
+                        let path = updater::apply_self_update(&avail.url, &avail.sha256)?;
+                        println!("Updated successfully at {}. Please restart CapX.", path.display());
+                    }
+                }
+            }
         }
     }
 

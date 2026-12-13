@@ -1,6 +1,8 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+pub mod updater;
+
 use capx_core::{Project, ProjectRegistry};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
