@@ -66,7 +66,7 @@ impl CapxOverlayApp {
             doc: AnnotationDocument::new(),
             active_tool: Tool::Arrow,
             active_color: Color::RED,
-            stroke_width: 3.0,
+            stroke_width: 2.0,
             beautify: BeautifyConfig::default(),
             selection: None,
             selecting_anchor: None,
@@ -242,6 +242,23 @@ impl CapxOverlayApp {
         }?;
         Some(Annotation::new(kind, style))
     }
+}
+
+fn dark_pill_btn(ui: &mut egui::Ui, label: &str, active: bool) -> egui::Response {
+    let btn = egui::Button::new(
+        egui::RichText::new(label).color(if active {
+            egui::Color32::WHITE
+        } else {
+            egui::Color32::from_rgb(226, 232, 240)
+        }),
+    )
+    .fill(if active {
+        egui::Color32::from_rgb(37, 99, 235)
+    } else {
+        egui::Color32::from_rgb(30, 41, 59)
+    })
+    .corner_radius(6.0);
+    ui.add(btn)
 }
 
 fn glass_frame() -> egui::Frame {
@@ -504,15 +521,31 @@ impl eframe::App for CapxOverlayApp {
                 });
         }
 
-        // 6. Sleek Floating Toolbar & Project Switcher
-        if self.selection.is_some() && self.selecting_anchor.is_none() {
+        // 6. Lightshot-style Floating Toolbar docked around the selection box
+        if let Some(sel) = self.selection
+            && self.selecting_anchor.is_none()
+        {
+            let screen_size = ctx.screen_rect().size();
+            let est_w = 820.0_f32.min(screen_size.x - 24.0);
+            let est_h = 46.0_f32;
+            let bar_x = (sel.right() - est_w)
+                .max(sel.x)
+                .clamp(12.0, (screen_size.x - est_w - 12.0).max(12.0));
+            let bar_y = if sel.bottom() + est_h + 14.0 <= screen_size.y {
+                sel.bottom() + 10.0
+            } else if sel.y - est_h - 14.0 >= 12.0 {
+                sel.y - est_h - 10.0
+            } else {
+                (sel.bottom() - est_h - 12.0).clamp(12.0, screen_size.y - est_h - 12.0)
+            };
+
             egui::Window::new("CapX Toolbar")
                 .title_bar(false)
                 .resizable(false)
                 .frame(glass_frame())
-                .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -24.0))
+                .fixed_pos(egui::pos2(bar_x, bar_y))
                 .show(ctx, |ui| {
-                    ui.style_mut().spacing.item_spacing = egui::vec2(6.0, 4.0);
+                    ui.style_mut().spacing.item_spacing = egui::vec2(5.0, 4.0);
                     ui.horizontal(|ui| {
                         for (tool, label) in [
                             (Tool::Select, "Select"),
@@ -522,32 +555,18 @@ impl eframe::App for CapxOverlayApp {
                             (Tool::Freehand, "Pen"),
                             (Tool::Highlight, "Mark"),
                             (Tool::Blur, "Blur"),
-                            (Tool::Pixelate, "Pixel"),
+                            (Tool::Pixelate, "Mosaic"),
                             (Tool::StepCounter, "123"),
                             (Tool::Text, "Text"),
                         ] {
-                            let selected = self.active_tool == tool;
-                            let btn = egui::Button::new(
-                                egui::RichText::new(label).color(if selected {
-                                    egui::Color32::WHITE
-                                } else {
-                                    egui::Color32::from_rgb(203, 213, 225)
-                                }),
-                            )
-                            .fill(if selected {
-                                egui::Color32::from_rgb(37, 99, 235)
-                            } else {
-                                egui::Color32::from_rgb(30, 41, 59)
-                            })
-                            .corner_radius(6.0);
-                            if ui.add(btn).clicked() {
+                            if dark_pill_btn(ui, label, self.active_tool == tool).clicked() {
                                 self.active_tool = tool;
                             }
                         }
 
                         ui.separator();
 
-                        // Color swatches
+                        // Color swatches (with visible ring on dark background)
                         for col in [
                             Color::RED,
                             Color::YELLOW,
@@ -563,16 +582,21 @@ impl eframe::App for CapxOverlayApp {
                             );
                             ui.painter().circle_filled(
                                 rect.center(),
-                                if is_cur { 7.5 } else { 6.0 },
+                                if is_cur { 7.0 } else { 5.5 },
                                 egui::Color32::from_rgb(col.r, col.g, col.b),
                             );
-                            if is_cur {
-                                ui.painter().circle_stroke(
-                                    rect.center(),
-                                    8.0,
-                                    egui::Stroke::new(1.5_f32, egui::Color32::WHITE),
-                                );
-                            }
+                            ui.painter().circle_stroke(
+                                rect.center(),
+                                if is_cur { 8.0 } else { 6.0 },
+                                egui::Stroke::new(
+                                    if is_cur { 1.8_f32 } else { 1.0_f32 },
+                                    if is_cur {
+                                        egui::Color32::WHITE
+                                    } else {
+                                        egui::Color32::from_rgb(100, 116, 139)
+                                    },
+                                ),
+                            );
                             if resp.clicked() {
                                 self.active_color = col;
                             }
@@ -580,40 +604,43 @@ impl eframe::App for CapxOverlayApp {
 
                         ui.separator();
 
-                        // Stroke width presets
+                        // Stroke width presets (S = 2, M = 4, L = 7)
                         for (w, lbl) in [(2.0_f32, "S"), (4.0_f32, "M"), (7.0_f32, "L")] {
                             let active = (self.stroke_width - w).abs() < 0.5;
-                            if ui.selectable_label(active, lbl).clicked() {
+                            if dark_pill_btn(ui, lbl, active).clicked() {
                                 self.stroke_width = w;
                             }
                         }
 
                         ui.separator();
                         if self.selected_annotation_idx.is_some()
-                            && ui.button("Del").clicked()
+                            && dark_pill_btn(ui, "Del", false).clicked()
                         {
                             self.delete_selected_annotation();
                         }
-                        if ui.button("Undo").clicked() {
+                        if dark_pill_btn(ui, "Undo", false).clicked() {
                             self.doc.undo();
                         }
-                        if ui.button("Redo").clicked() {
+                        if dark_pill_btn(ui, "Redo", false).clicked() {
                             self.doc.redo();
                         }
-                        ui.checkbox(&mut self.beautify.enabled, "Beautify");
+                        if dark_pill_btn(ui, "✨ Beautify", self.beautify.enabled).clicked() {
+                            self.beautify.enabled = !self.beautify.enabled;
+                        }
 
                         ui.separator();
                         let proj_label = format!("📁 {}", self.config.registry.active().name);
-                        if ui.button(proj_label).clicked() {
+                        if dark_pill_btn(ui, &proj_label, self.show_project_popup).clicked() {
                             self.show_project_popup = !self.show_project_popup;
                         }
 
                         ui.separator();
-                        if ui.button("Copy").clicked() && self.copy_to_clipboard(scale) {
+                        if dark_pill_btn(ui, "Copy", false).clicked() && self.copy_to_clipboard(scale)
+                        {
                             self.status_message = Some("✓ Copied image to clipboard!".to_string());
                             self.close_at = Some(Instant::now() + Duration::from_millis(500));
                         }
-                        if ui.button("Save").clicked() {
+                        if dark_pill_btn(ui, "Save", false).clicked() {
                             self.save_local(scale);
                         }
                         let upload_btn = egui::Button::new(
@@ -912,7 +939,7 @@ fn draw_egui_annotation(painter: &egui::Painter, ann: &Annotation, is_selected: 
                 egui::Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), 80),
             );
         }
-        AnnotationKind::Blur { rect, .. } | AnnotationKind::Pixelate { rect, .. } => {
+        AnnotationKind::Blur { rect, .. } => {
             let r = egui::Rect::from_min_size(
                 egui::pos2(rect.x, rect.y),
                 egui::vec2(rect.width, rect.height),
@@ -922,6 +949,32 @@ fn draw_egui_annotation(painter: &egui::Painter, ann: &Annotation, is_selected: 
                 r,
                 4.0,
                 egui::Stroke::new(1.0_f32, egui::Color32::from_white_alpha(80)),
+                egui::StrokeKind::Middle,
+            );
+        }
+        AnnotationKind::Pixelate { rect, .. } => {
+            let r = egui::Rect::from_min_size(
+                egui::pos2(rect.x, rect.y),
+                egui::vec2(rect.width, rect.height),
+            );
+            painter.rect_filled(r, 2.0, egui::Color32::from_black_alpha(110));
+            // Draw mosaic grid preview so Mosaic is visually distinct from Blur
+            let step = 10.0_f32;
+            let grid_stroke = egui::Stroke::new(1.0_f32, egui::Color32::from_white_alpha(45));
+            let mut gx = r.min.x + step;
+            while gx < r.max.x {
+                painter.line_segment([egui::pos2(gx, r.min.y), egui::pos2(gx, r.max.y)], grid_stroke);
+                gx += step;
+            }
+            let mut gy = r.min.y + step;
+            while gy < r.max.y {
+                painter.line_segment([egui::pos2(r.min.x, gy), egui::pos2(r.max.x, gy)], grid_stroke);
+                gy += step;
+            }
+            painter.rect_stroke(
+                r,
+                2.0,
+                egui::Stroke::new(1.0_f32, egui::Color32::from_white_alpha(90)),
                 egui::StrokeKind::Middle,
             );
         }

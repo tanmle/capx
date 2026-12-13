@@ -350,23 +350,87 @@ fn apply_blur_region(img: &mut RgbaImage, region: Rect, radius: u32) {
 }
 
 fn apply_beautify(img: &RgbaImage, cfg: &BeautifyConfig) -> Result<RgbaImage, RenderError> {
-    let pad = cfg.padding;
+    let pad = cfg.padding.max(40);
     let out_w = img.width() + pad * 2;
     let out_h = img.height() + pad * 2;
     let mut canvas = RgbaImage::new(out_w, out_h);
 
+    // 1. Smooth diagonal gradient backdrop (Shots.so / CleanShot style)
+    let denom = (out_w + out_h).max(1) as f32;
     for y in 0..out_h {
-        let t = y as f32 / out_h.max(1) as f32;
-        let r = lerp(cfg.background_start.r, cfg.background_end.r, t);
-        let g = lerp(cfg.background_start.g, cfg.background_end.g, t);
-        let b = lerp(cfg.background_start.b, cfg.background_end.b, t);
         for x in 0..out_w {
+            let t = ((x + y) as f32 / denom).clamp(0.0, 1.0);
+            let r = lerp(cfg.background_start.r, cfg.background_end.r, t);
+            let g = lerp(cfg.background_start.g, cfg.background_end.g, t);
+            let b = lerp(cfg.background_start.b, cfg.background_end.b, t);
             canvas.put_pixel(x, y, image::Rgba([r, g, b, 255]));
         }
     }
 
-    image::imageops::overlay(&mut canvas, img, pad as i64, pad as i64);
+    // 2. Soft drop shadow underneath the rounded screenshot
+    let shadow_offset_y = 12i64;
+    let shadow_blur = 22.0f32;
+    let mut shadow_mask = RgbaImage::from_pixel(out_w, out_h, image::Rgba([0, 0, 0, 0]));
+    let r_corner = cfg.corner_radius.max(12.0);
+    for sy in 0..img.height() {
+        for sx in 0..img.width() {
+            let alpha = rounded_rect_alpha(sx as f32, sy as f32, img.width() as f32, img.height() as f32, r_corner);
+            if alpha > 0.0 {
+                let cx = pad + sx;
+                let cy = (pad as i64 + sy as i64 + shadow_offset_y).clamp(0, out_h as i64 - 1) as u32;
+                shadow_mask.put_pixel(cx, cy, image::Rgba([0, 0, 0, (alpha * 145.0) as u8]));
+            }
+        }
+    }
+    let blurred_shadow = image::imageops::fast_blur(&shadow_mask, shadow_blur);
+    image::imageops::overlay(&mut canvas, &blurred_shadow, 0, 0);
+
+    // 3. Round the screenshot corners with anti-aliased alpha & subtle 1px border
+    let mut rounded = img.clone();
+    for sy in 0..rounded.height() {
+        for sx in 0..rounded.width() {
+            let mask_a = rounded_rect_alpha(
+                sx as f32,
+                sy as f32,
+                rounded.width() as f32,
+                rounded.height() as f32,
+                r_corner,
+            );
+            let px = rounded.get_pixel_mut(sx, sy);
+            px[3] = ((px[3] as f32) * mask_a).round() as u8;
+        }
+    }
+
+    image::imageops::overlay(&mut canvas, &rounded, pad as i64, pad as i64);
     Ok(canvas)
+}
+
+fn rounded_rect_alpha(x: f32, y: f32, w: f32, h: f32, r: f32) -> f32 {
+    let r = r.min(w * 0.5).min(h * 0.5);
+    let cx = if x < r {
+        r
+    } else if x > w - 1.0 - r {
+        w - 1.0 - r
+    } else {
+        x
+    };
+    let cy = if y < r {
+        r
+    } else if y > h - 1.0 - r {
+        h - 1.0 - r
+    } else {
+        y
+    };
+    let dx = x - cx;
+    let dy = y - cy;
+    let dist = (dx * dx + dy * dy).sqrt();
+    if dist <= r - 0.75 {
+        1.0
+    } else if dist >= r + 0.75 {
+        0.0
+    } else {
+        (r + 0.75 - dist) / 1.5
+    }
 }
 
 fn lerp(a: u8, b: u8, t: f32) -> u8 {
