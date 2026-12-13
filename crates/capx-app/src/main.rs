@@ -1,0 +1,185 @@
+mod overlay;
+
+use arboard::Clipboard;
+use capx_capture::capture_primary_monitor;
+use capx_sync::{AppConfig, MyDayClient, load_recent_captures};
+use clap::{Parser, Subcommand};
+use eframe::egui;
+
+use crate::overlay::CapxOverlayApp;
+
+#[derive(Parser)]
+#[command(name = "capx", version, about = "10x Lightshot screenshot tool in Rust")]
+struct Cli {
+    #[command(subcommand)]
+    command: Option<Commands>,
+}
+
+#[derive(Subcommand)]
+enum Commands {
+    /// Capture screen and open interactive annotation overlay (default)
+    Capture,
+    /// Manage hybrid local & remote projects
+    Projects {
+        #[command(subcommand)]
+        action: ProjectAction,
+    },
+    /// Manage CapX configuration and myday.io.vn token
+    Config {
+        #[command(subcommand)]
+        action: ConfigAction,
+    },
+    /// List recent local captures
+    Recent {
+        #[arg(short, long, default_value_t = 10)]
+        limit: usize,
+    },
+    /// Regenerate a short URL on https://www.myday.io.vn/ and copy to clipboard
+    RegenerateUrl {
+        /// Remote screenshot ID returned by myday.io.vn
+        screenshot_id: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum ProjectAction {
+    List,
+    Add { name: String },
+    Use { slug: String },
+    SyncRemote,
+}
+
+#[derive(Subcommand)]
+enum ConfigAction {
+    Show,
+    SetToken { token: String },
+    SetServer { url: String },
+}
+
+fn main() -> anyhow::Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .init();
+
+    let cli = Cli::parse();
+    let cfg_path = AppConfig::default_config_path();
+    let mut cfg = AppConfig::load_or_default(&cfg_path);
+
+    match cli.command.unwrap_or(Commands::Capture) {
+        Commands::Capture => run_overlay(cfg)?,
+        Commands::Projects { action } => match action {
+            ProjectAction::List => {
+                for p in &cfg.registry.projects {
+                    let marker = if p.slug == cfg.registry.active_slug {
+                        "*"
+                    } else {
+                        " "
+                    };
+                    let remote = p.remote_project_id.as_deref().unwrap_or("local");
+                    println!("{marker} {} ({}) [{}]", p.name, p.slug, remote);
+                }
+            }
+            ProjectAction::Add { name } => {
+                let p = cfg.registry.add_or_select_local(&name).clone();
+                cfg.save(&cfg_path)?;
+                println!("Created & selected project: {} ({})", p.name, p.slug);
+            }
+            ProjectAction::Use { slug } => {
+                if cfg.registry.set_active(&slug) {
+                    cfg.save(&cfg_path)?;
+                    println!("Active project: {}", slug);
+                } else {
+                    eprintln!("Project slug not found: {slug}");
+                    std::process::exit(1);
+                }
+            }
+            ProjectAction::SyncRemote => {
+                let Some(token) = cfg.api_token.clone() else {
+                    anyhow::bail!("API token not configured. Run: capx config set-token <TOKEN>");
+                };
+                let client = MyDayClient::new(&cfg.server_url, token)?;
+                let remote = client.fetch_remote_projects()?;
+                let count = remote.len();
+                cfg.registry.merge_remote(remote);
+                cfg.save(&cfg_path)?;
+                println!("Synced {count} remote projects from {}", cfg.server_url);
+            }
+        },
+        Commands::Config { action } => match action {
+            ConfigAction::Show => {
+                println!("Config file: {}", cfg_path.display());
+                println!("Save root:   {}", cfg.save_root.display());
+                println!("Server URL:  {}", cfg.server_url);
+                println!(
+                    "API token:   {}",
+                    if cfg.api_token.is_some() {
+                        "<configured>"
+                    } else {
+                        "<not set>"
+                    }
+                );
+            }
+            ConfigAction::SetToken { token } => {
+                cfg.api_token = Some(token);
+                cfg.save(&cfg_path)?;
+                println!("Saved API token to {}", cfg_path.display());
+            }
+            ConfigAction::SetServer { url } => {
+                cfg.server_url = url;
+                cfg.save(&cfg_path)?;
+                println!("Saved server URL: {}", cfg.server_url);
+            }
+        },
+        Commands::Recent { limit } => {
+            let items = load_recent_captures(&cfg.save_root, limit);
+            if items.is_empty() {
+                println!("No captures found in {}", cfg.save_root.display());
+            } else {
+                for item in items {
+                    let url = item.share_url.as_deref().unwrap_or("<local only>");
+                    println!(
+                        "[{}] {} ({}x{}) -> {} | {}",
+                        item.project_slug,
+                        item.local_path.display(),
+                        item.width,
+                        item.height,
+                        url,
+                        item.created_at.format("%Y-%m-%d %H:%M:%S")
+                    );
+                }
+            }
+        }
+        Commands::RegenerateUrl { screenshot_id } => {
+            let Some(token) = cfg.api_token.clone() else {
+                anyhow::bail!("API token not configured. Run: capx config set-token <TOKEN>");
+            };
+            let client = MyDayClient::new(&cfg.server_url, token)?;
+            let updated = client.regenerate_url(&screenshot_id)?;
+            if let Ok(mut cb) = Clipboard::new() {
+                let _ = cb.set_text(updated.share_url.clone());
+            }
+            println!("Regenerated URL (copied): {}", updated.share_url);
+            println!("Raw image URL: {}", updated.raw_url);
+        }
+    }
+
+    Ok(())
+}
+
+fn run_overlay(cfg: AppConfig) -> anyhow::Result<()> {
+    let frame = capture_primary_monitor()?;
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_fullscreen(true)
+            .with_decorations(false)
+            .with_always_on_top(),
+        ..Default::default()
+    };
+
+    eframe::run_native(
+        "CapX",
+        options,
+        Box::new(|_cc| Ok(Box::new(CapxOverlayApp::new(frame, cfg)))),
+    )
+    .map_err(|e| anyhow::anyhow!("overlay error: {e}"))
+}

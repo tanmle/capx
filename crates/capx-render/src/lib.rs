@@ -1,0 +1,374 @@
+use std::io::Cursor;
+
+use capx_core::{Annotation, AnnotationKind, Color, Point, Rect};
+use image::{ImageFormat, RgbaImage};
+use thiserror::Error;
+use tiny_skia::{
+    FillRule, LineCap, LineJoin, Paint, PathBuilder, Pixmap, Stroke, Transform,
+};
+
+#[derive(Debug, Error)]
+pub enum RenderError {
+    #[error("invalid target dimensions: {0}x{1}")]
+    InvalidDimensions(u32, u32),
+    #[error("image encoding failed: {0}")]
+    Encode(#[from] image::ImageError),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExportFormat {
+    Png,
+    Webp,
+    Jpeg,
+}
+
+#[derive(Debug, Clone)]
+pub struct BeautifyConfig {
+    pub enabled: bool,
+    pub padding: u32,
+    pub corner_radius: f32,
+    pub background_start: Color,
+    pub background_end: Color,
+}
+
+impl Default for BeautifyConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            padding: 32,
+            corner_radius: 14.0,
+            background_start: Color::rgb(99, 102, 241),
+            background_end: Color::rgb(236, 72, 153),
+        }
+    }
+}
+
+/// Renders non-destructive vector annotations onto a cropped RGBA image.
+pub fn render_composite(
+    base: &RgbaImage,
+    annotations: &[Annotation],
+    crop_offset: Point,
+    beautify: &BeautifyConfig,
+) -> Result<RgbaImage, RenderError> {
+    let width = base.width();
+    let height = base.height();
+    if width == 0 || height == 0 {
+        return Err(RenderError::InvalidDimensions(width, height));
+    }
+
+    let mut working = base.clone();
+
+    // Pass 1: Pixel-level redaction effects (Blur / Pixelate) before vector strokes.
+    for ann in annotations {
+        match &ann.kind {
+            AnnotationKind::Blur { rect, radius } => {
+                let local = rect.translate(-crop_offset.x, -crop_offset.y);
+                apply_blur_region(&mut working, local, (*radius).max(2));
+            }
+            AnnotationKind::Pixelate { rect, block_size } => {
+                let local = rect.translate(-crop_offset.x, -crop_offset.y);
+                apply_pixelate_region(&mut working, local, (*block_size).max(4));
+            }
+            _ => {}
+        }
+    }
+
+    // Pass 2: Anti-aliased vector shapes via tiny-skia.
+    let mut pixmap = Pixmap::from_vec(
+        working.into_raw(),
+        tiny_skia::IntSize::from_wh(width, height)
+            .ok_or(RenderError::InvalidDimensions(width, height))?,
+    )
+    .ok_or(RenderError::InvalidDimensions(width, height))?;
+
+    for ann in annotations {
+        draw_annotation(&mut pixmap, ann, crop_offset);
+    }
+
+    let mut result = RgbaImage::from_raw(width, height, pixmap.take())
+        .ok_or(RenderError::InvalidDimensions(width, height))?;
+
+    if beautify.enabled {
+        result = apply_beautify(&result, beautify)?;
+    }
+
+    Ok(result)
+}
+
+/// Encodes a rendered RGBA image into PNG, WebP, or JPEG bytes.
+pub fn encode_image(img: &RgbaImage, format: ExportFormat) -> Result<Vec<u8>, RenderError> {
+    let mut buf = Cursor::new(Vec::new());
+    let image_fmt = match format {
+        ExportFormat::Png => ImageFormat::Png,
+        ExportFormat::Webp => ImageFormat::WebP,
+        ExportFormat::Jpeg => ImageFormat::Jpeg,
+    };
+    image::DynamicImage::ImageRgba8(img.clone()).write_to(&mut buf, image_fmt)?;
+    Ok(buf.into_inner())
+}
+
+fn to_skia_paint(color: Color) -> Paint<'static> {
+    let mut paint = Paint::default();
+    paint.set_color_rgba8(color.r, color.g, color.b, color.a);
+    paint.anti_alias = true;
+    paint
+}
+
+fn draw_annotation(pixmap: &mut Pixmap, ann: &Annotation, offset: Point) {
+    let paint = to_skia_paint(ann.style.color);
+    let stroke = Stroke {
+        width: ann.style.width.max(1.0),
+        line_cap: LineCap::Round,
+        line_join: LineJoin::Round,
+        ..Stroke::default()
+    };
+
+    match &ann.kind {
+        AnnotationKind::Line { start, end } => {
+            let mut pb = PathBuilder::new();
+            pb.move_to(start.x - offset.x, start.y - offset.y);
+            pb.line_to(end.x - offset.x, end.y - offset.y);
+            if let Some(path) = pb.finish() {
+                pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+            }
+        }
+        AnnotationKind::Arrow { start, end } => {
+            let sx = start.x - offset.x;
+            let sy = start.y - offset.y;
+            let ex = end.x - offset.x;
+            let ey = end.y - offset.y;
+
+            let mut pb = PathBuilder::new();
+            pb.move_to(sx, sy);
+            pb.line_to(ex, ey);
+            if let Some(path) = pb.finish() {
+                pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+            }
+
+            // Arrowhead wings
+            let angle = (ey - sy).atan2(ex - sx);
+            let head_len = (ann.style.width * 4.5).max(12.0);
+            let wing_angle = 0.45_f32;
+            let x1 = ex - head_len * (angle - wing_angle).cos();
+            let y1 = ey - head_len * (angle - wing_angle).sin();
+            let x2 = ex - head_len * (angle + wing_angle).cos();
+            let y2 = ey - head_len * (angle + wing_angle).sin();
+
+            let mut head = PathBuilder::new();
+            head.move_to(ex, ey);
+            head.line_to(x1, y1);
+            head.line_to(x2, y2);
+            head.close();
+            if let Some(path) = head.finish() {
+                pixmap.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
+            }
+        }
+        AnnotationKind::Rect { rect, filled } => {
+            let local = rect.translate(-offset.x, -offset.y);
+            if let Some(sk_rect) =
+                tiny_skia::Rect::from_xywh(local.x, local.y, local.width.max(1.0), local.height.max(1.0))
+            {
+                let path = PathBuilder::from_rect(sk_rect);
+                if *filled {
+                    pixmap.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
+                } else {
+                    pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+                }
+            }
+        }
+        AnnotationKind::Ellipse { rect, filled } => {
+            let local = rect.translate(-offset.x, -offset.y);
+            if let Some(sk_rect) =
+                tiny_skia::Rect::from_xywh(local.x, local.y, local.width.max(1.0), local.height.max(1.0))
+                && let Some(path) = PathBuilder::from_oval(sk_rect)
+            {
+                if *filled {
+                    pixmap.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
+                } else {
+                    pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+                }
+            }
+        }
+        AnnotationKind::Freehand { points } => {
+            if points.len() < 2 {
+                return;
+            }
+            let mut pb = PathBuilder::new();
+            pb.move_to(points[0].x - offset.x, points[0].y - offset.y);
+            for pt in &points[1..] {
+                pb.line_to(pt.x - offset.x, pt.y - offset.y);
+            }
+            if let Some(path) = pb.finish() {
+                pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+            }
+        }
+        AnnotationKind::Highlight { rect } => {
+            let local = rect.translate(-offset.x, -offset.y);
+            if let Some(sk_rect) =
+                tiny_skia::Rect::from_xywh(local.x, local.y, local.width.max(1.0), local.height.max(1.0))
+            {
+                let mut hi_paint = to_skia_paint(Color::rgba(
+                    ann.style.color.r,
+                    ann.style.color.g,
+                    ann.style.color.b,
+                    90,
+                ));
+                hi_paint.blend_mode = tiny_skia::BlendMode::SourceOver;
+                let path = PathBuilder::from_rect(sk_rect);
+                pixmap.fill_path(&path, &hi_paint, FillRule::Winding, Transform::identity(), None);
+            }
+        }
+        AnnotationKind::StepCounter { center, radius, .. } => {
+            let cx = center.x - offset.x;
+            let cy = center.y - offset.y;
+            if let Some(path) = PathBuilder::from_circle(cx, cy, *radius) {
+                pixmap.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
+                let white_stroke = Stroke {
+                    width: 2.0,
+                    ..Stroke::default()
+                };
+                let white = to_skia_paint(Color::WHITE);
+                pixmap.stroke_path(&path, &white, &white_stroke, Transform::identity(), None);
+            }
+        }
+        AnnotationKind::Blur { .. } | AnnotationKind::Pixelate { .. } | AnnotationKind::Text { .. } => {
+            // Blur/Pixelate handled in pass 1; Text rendering handled by UI/font layer.
+        }
+    }
+}
+
+fn apply_pixelate_region(img: &mut RgbaImage, region: Rect, block: u32) {
+    let bounds = Rect::new(0.0, 0.0, img.width() as f32, img.height() as f32);
+    let clamped = region.clamp_to(bounds);
+    if clamped.is_empty() {
+        return;
+    }
+    let x0 = clamped.x as u32;
+    let y0 = clamped.y as u32;
+    let x1 = clamped.right().min(img.width() as f32) as u32;
+    let y1 = clamped.bottom().min(img.height() as f32) as u32;
+
+    let mut by = y0;
+    while by < y1 {
+        let mut bx = x0;
+        while bx < x1 {
+            let bw = (bx + block).min(x1) - bx;
+            let bh = (by + block).min(y1) - by;
+            let mut sum = [0u64; 4];
+            let count = (bw * bh) as u64;
+            for py in by..by + bh {
+                for px in bx..bx + bw {
+                    let p = img.get_pixel(px, py);
+                    for i in 0..4 {
+                        sum[i] += p[i] as u64;
+                    }
+                }
+            }
+            let avg = image::Rgba([
+                (sum[0] / count) as u8,
+                (sum[1] / count) as u8,
+                (sum[2] / count) as u8,
+                (sum[3] / count) as u8,
+            ]);
+            for py in by..by + bh {
+                for px in bx..bx + bw {
+                    img.put_pixel(px, py, avg);
+                }
+            }
+            bx += block;
+        }
+        by += block;
+    }
+}
+
+fn apply_blur_region(img: &mut RgbaImage, region: Rect, radius: u32) {
+    let bounds = Rect::new(0.0, 0.0, img.width() as f32, img.height() as f32);
+    let clamped = region.clamp_to(bounds);
+    if clamped.is_empty() {
+        return;
+    }
+    let x0 = clamped.x as u32;
+    let y0 = clamped.y as u32;
+    let w = (clamped.width as u32).max(1);
+    let h = (clamped.height as u32).max(1);
+
+    let sub = image::imageops::crop_imm(img, x0, y0, w, h).to_image();
+    let blurred = image::imageops::fast_blur(&sub, radius as f32);
+    image::imageops::replace(img, &blurred, x0 as i64, y0 as i64);
+}
+
+fn apply_beautify(img: &RgbaImage, cfg: &BeautifyConfig) -> Result<RgbaImage, RenderError> {
+    let pad = cfg.padding;
+    let out_w = img.width() + pad * 2;
+    let out_h = img.height() + pad * 2;
+    let mut canvas = RgbaImage::new(out_w, out_h);
+
+    for y in 0..out_h {
+        let t = y as f32 / out_h.max(1) as f32;
+        let r = lerp(cfg.background_start.r, cfg.background_end.r, t);
+        let g = lerp(cfg.background_start.g, cfg.background_end.g, t);
+        let b = lerp(cfg.background_start.b, cfg.background_end.b, t);
+        for x in 0..out_w {
+            canvas.put_pixel(x, y, image::Rgba([r, g, b, 255]));
+        }
+    }
+
+    image::imageops::overlay(&mut canvas, img, pad as i64, pad as i64);
+    Ok(canvas)
+}
+
+fn lerp(a: u8, b: u8, t: f32) -> u8 {
+    ((a as f32) + ((b as f32) - (a as f32)) * t).round().clamp(0.0, 255.0) as u8
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use capx_core::StrokeStyle;
+
+    #[test]
+    fn render_arrow_and_encode_png_webp() {
+        let base = RgbaImage::from_pixel(200, 150, image::Rgba([255, 255, 255, 255]));
+        let arrow = Annotation::new(
+            AnnotationKind::Arrow {
+                start: Point::new(20.0, 20.0),
+                end: Point::new(150.0, 100.0),
+            },
+            StrokeStyle::default(),
+        );
+        let out = render_composite(&base, &[arrow], Point::new(0.0, 0.0), &BeautifyConfig::default())
+            .unwrap();
+        assert_eq!(out.dimensions(), (200, 150));
+        // Arrowhead tip should be painted red
+        assert_eq!(out.get_pixel(149, 99)[0], 239);
+
+        let png = encode_image(&out, ExportFormat::Png).unwrap();
+        assert!(png.starts_with(b"\x89PNG"));
+
+        let webp = encode_image(&out, ExportFormat::Webp).unwrap();
+        assert!(webp.starts_with(b"RIFF"));
+    }
+
+    #[test]
+    fn pixelate_replaces_region_with_blocks() {
+        let mut base = RgbaImage::new(40, 40);
+        for y in 0..40 {
+            for x in 0..40 {
+                let c = if (x + y) % 2 == 0 { 0 } else { 255 };
+                base.put_pixel(x, y, image::Rgba([c, c, c, 255]));
+            }
+        }
+        let ann = Annotation::new(
+            AnnotationKind::Pixelate {
+                rect: Rect::new(0.0, 0.0, 20.0, 20.0),
+                block_size: 10,
+            },
+            StrokeStyle::default(),
+        );
+        let out = render_composite(&base, &[ann], Point::new(0.0, 0.0), &BeautifyConfig::default())
+            .unwrap();
+        let p0 = out.get_pixel(0, 0);
+        let p1 = out.get_pixel(5, 5);
+        assert_eq!(p0, p1);
+    }
+}
