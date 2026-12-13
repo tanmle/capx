@@ -100,12 +100,26 @@ pub fn render_composite(
                     content,
                     font_size,
                 } => {
+                    let tx = position.x - crop_offset.x;
+                    let ty = position.y - crop_offset.y;
+                    for (ox, oy) in [
+                        (-1.5_f32, -1.5),
+                        (1.5, -1.5),
+                        (-1.5, 1.5),
+                        (1.5, 1.5),
+                        (0.0, -2.0),
+                        (0.0, 2.0),
+                        (-2.0, 0.0),
+                        (2.0, 0.0),
+                    ] {
+                        draw_text(&mut result, &font, content, tx + ox, ty + oy, *font_size, Color::WHITE);
+                    }
                     draw_text(
                         &mut result,
                         &font,
                         content,
-                        position.x - crop_offset.x,
-                        position.y - crop_offset.y,
+                        tx,
+                        ty,
                         *font_size,
                         ann.style.color,
                     );

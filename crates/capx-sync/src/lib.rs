@@ -329,6 +329,44 @@ impl MyDayClient {
         }
         Ok(resp.json()?)
     }
+
+    /// Updates an existing screenshot in-place on `myday.io.vn` keeping the same `/c/{code}` URL.
+    pub fn update_by_code(
+        &self,
+        code: &str,
+        bytes: &[u8],
+        width: u32,
+        height: u32,
+        annotations_json: Option<&str>,
+    ) -> Result<UploadedScreenshot, SyncError> {
+        let part = reqwest::blocking::multipart::Part::bytes(bytes.to_vec())
+            .file_name(format!("capx-{code}.webp"))
+            .mime_str("image/webp")?;
+
+        let mut form = reqwest::blocking::multipart::Form::new()
+            .part("file", part)
+            .text("width", width.to_string())
+            .text("height", height.to_string());
+
+        if let Some(ann_json) = annotations_json {
+            form = form.text("annotations_json", ann_json.to_string());
+        }
+
+        let url = format!("{}/api/capx/screenshots/by-code/{}", self.base_url, code);
+        let resp = self
+            .http
+            .post(url)
+            .bearer_auth(&self.token)
+            .multipart(form)
+            .send()?;
+        if !resp.status().is_success() {
+            return Err(SyncError::Server {
+                status: resp.status().as_u16(),
+                body: resp.text().unwrap_or_default(),
+            });
+        }
+        Ok(resp.json()?)
+    }
 }
 
 #[cfg(test)]

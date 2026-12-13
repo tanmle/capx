@@ -177,6 +177,11 @@ fn open_folder(path: &std::path::Path) {
 }
 
 fn build_tray_icon() -> anyhow::Result<Icon> {
+    let (rgba, size) = build_app_icon_rgba();
+    Ok(Icon::from_rgba(rgba, size, size)?)
+}
+
+pub fn build_app_icon_rgba() -> (Vec<u8>, u32) {
     let size = 64u32;
     let mut rgba = vec![0u8; (size * size * 4) as usize];
     let center = (size as f32 - 1.0) * 0.5;
@@ -188,7 +193,6 @@ fn build_tray_icon() -> anyhow::Result<Icon> {
             let fy = y as f32;
             let idx = ((y * size + x) * 4) as usize;
 
-            // Rounded square badge mask
             let cx = fx.clamp(corner_r, size as f32 - 1.0 - corner_r);
             let cy = fy.clamp(corner_r, size as f32 - 1.0 - corner_r);
             let dist_corner = ((fx - cx).powi(2) + (fy - cy).powi(2)).sqrt();
@@ -196,13 +200,11 @@ fn build_tray_icon() -> anyhow::Result<Icon> {
                 continue;
             }
 
-            // Viewfinder corner brackets (indigo -> emerald gradient)
             let in_pad = fx >= 13.0 && fx <= 50.0 && fy >= 13.0 && fy <= 50.0;
             let on_edge = fx <= 18.0 || fx >= 45.0 || fy <= 18.0 || fy >= 45.0;
             let in_arm = (fx <= 26.0 || fx >= 37.0) && (fy <= 26.0 || fy >= 37.0);
             let is_bracket = in_pad && on_edge && in_arm;
 
-            // Center glowing aperture dot
             let dist_center = ((fx - center).powi(2) + (fy - center).powi(2)).sqrt();
             let is_lens = dist_center <= 7.5;
 
@@ -213,7 +215,6 @@ fn build_tray_icon() -> anyhow::Result<Icon> {
                 rgba[idx + 2] = (248.0 + (94.0 - 248.0) * t) as u8;
                 rgba[idx + 3] = 255;
             } else {
-                // Deep obsidian slate background
                 rgba[idx] = 15;
                 rgba[idx + 1] = 23;
                 rgba[idx + 2] = 42;
@@ -221,5 +222,5 @@ fn build_tray_icon() -> anyhow::Result<Icon> {
             }
         }
     }
-    Ok(Icon::from_rgba(rgba, size, size)?)
+    (rgba, size)
 }

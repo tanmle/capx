@@ -309,12 +309,21 @@ fn open_remote_image(uri: &str, cfg: AppConfig) -> anyhow::Result<()> {
         image: rgba,
     };
 
-    let win_w = (w as f32).clamp(640.0, 1400.0);
-    let win_h = (h as f32 + 90.0).clamp(420.0, 900.0);
+    let fit_scale = (1280.0 / w as f32).min(820.0 / h as f32).min(1.0);
+    let win_w = (w as f32 * fit_scale).max(460.0);
+    let win_h = (h as f32 * fit_scale).max(340.0);
+    let (icon_rgba, icon_size) = tray::build_app_icon_rgba();
+    let icon_data = egui::IconData {
+        rgba: icon_rgba,
+        width: icon_size,
+        height: icon_size,
+    };
     let options = eframe::NativeOptions {
         renderer: eframe::Renderer::Wgpu,
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([win_w, win_h])
+            .with_resizable(false)
+            .with_icon(icon_data)
             .with_decorations(true),
         ..Default::default()
     };
@@ -323,7 +332,7 @@ fn open_remote_image(uri: &str, cfg: AppConfig) -> anyhow::Result<()> {
         "CapX Editor",
         options,
         Box::new(|cc| {
-            let mut app = CapxOverlayApp::with_remote_bundle(frame, cfg, initial_annotations);
+            let mut app = CapxOverlayApp::with_remote_bundle(frame, cfg, initial_annotations, code_opt);
             app.ensure_texture(&cc.egui_ctx);
             Ok(Box::new(app))
         }),

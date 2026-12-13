@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use arboard::{Clipboard, ImageData};
@@ -8,7 +9,9 @@ use capx_core::{
     skitch_arrow_polygon,
 };
 use capx_render::{BeautifyConfig, ExportFormat, encode_image, render_composite};
-use capx_sync::{AppConfig, MyDayClient, save_local_capture, update_capture_urls};
+use capx_sync::{
+    AppConfig, MyDayClient, fetch_screenshot_bundle, save_local_capture, update_capture_urls,
+};
 use eframe::egui;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -63,6 +66,9 @@ pub struct CapxOverlayApp {
     resizing_selection_handle: Option<SelectionHandle>,
     pending_remote_annotations: Option<Vec<Annotation>>,
     select_full_on_first_frame: bool,
+    is_remote_editor: bool,
+    remote_code: Option<String>,
+    live_sync_rx: Option<mpsc::Receiver<Vec<Annotation>>>,
 
     // Drawing state in logical coordinates (with live drag preview)
     drawing_start: Option<Point>,
@@ -83,6 +89,7 @@ pub struct CapxOverlayApp {
     // Text tool inline input
     pending_text_pos: Option<Point>,
     pending_text_buf: String,
+    pending_text_edit_idx: Option<usize>,
     status_message: Option<String>,
     shown: bool,
     close_at: Option<Instant>,
@@ -104,6 +111,9 @@ impl CapxOverlayApp {
             resizing_selection_handle: None,
             pending_remote_annotations: None,
             select_full_on_first_frame: false,
+            is_remote_editor: false,
+            remote_code: None,
+            live_sync_rx: None,
             drawing_start: None,
             drawing_current: None,
             freehand_points: Vec::new(),
@@ -118,6 +128,7 @@ impl CapxOverlayApp {
             style_popup_pos: None,
             pending_text_pos: None,
             pending_text_buf: String::new(),
+            pending_text_edit_idx: None,
             status_message: None,
             shown: false,
             close_at: None,
@@ -128,12 +139,36 @@ impl CapxOverlayApp {
         frame: CapturedFrame,
         config: AppConfig,
         annotations: Vec<Annotation>,
+        remote_code: Option<String>,
     ) -> Self {
         let mut app = Self::new(frame, config);
         app.select_full_on_first_frame = true;
+        app.is_remote_editor = true;
+        app.remote_code = remote_code.clone();
         if !annotations.is_empty() {
-            app.pending_remote_annotations = Some(annotations);
+            app.pending_remote_annotations = Some(annotations.clone());
             app.active_tool = Tool::Select;
+        }
+        if let Some(code) = remote_code {
+            let server_url = app.config.server_url.clone();
+            let mut last_json = serde_json::to_string(&annotations).unwrap_or_default();
+            let (tx, rx) = mpsc::channel();
+            app.live_sync_rx = Some(rx);
+            std::thread::spawn(move || {
+                loop {
+                    std::thread::sleep(Duration::from_millis(1800));
+                    if let Ok(bundle) = fetch_screenshot_bundle(&server_url, &code) {
+                        let next_json =
+                            serde_json::to_string(&bundle.annotations).unwrap_or_default();
+                        if next_json != last_json {
+                            last_json = next_json;
+                            if tx.send(bundle.annotations).is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            });
         }
         app
     }
@@ -238,7 +273,21 @@ impl CapxOverlayApp {
                 self.frame.image.height() as f32 / scale,
             )
         });
-        let phys_rect = sel.to_physical(scale);
+        let phys_rect = if self.is_remote_editor {
+            Rect::new(
+                0.0,
+                0.0,
+                self.frame.image.width() as f32,
+                self.frame.image.height() as f32,
+            )
+        } else {
+            sel.to_physical(scale)
+        };
+        let export_scale = if self.is_remote_editor {
+            self.frame.image.width() as f32 / sel.width.max(1.0)
+        } else {
+            scale
+        };
         let base_cropped = self.frame.crop(phys_rect);
         let base_bytes_opt = if !self.doc.items().is_empty() {
             encode_image(&base_cropped, ExportFormat::Webp).ok()
@@ -251,7 +300,7 @@ impl CapxOverlayApp {
             .items()
             .iter()
             .map(|a| {
-                let mut s = scale_annotation(a, scale);
+                let mut s = scale_annotation(a, export_scale);
                 s.translate(-offset.x, -offset.y);
                 s
             })
@@ -262,15 +311,33 @@ impl CapxOverlayApp {
             None
         };
 
-        match self.render_selected_region(scale).and_then(|img| {
-            Ok((
-                img.width(),
-                img.height(),
-                encode_image(&img, ExportFormat::Webp)?,
-            ))
-        }) {
-            Ok((w, h, bytes)) => match save_local_capture(&self.config, &bytes, "webp", w, h, None)
-            {
+        let rendered_res = render_composite(
+            &base_cropped,
+            &local_phys_anns,
+            Point::new(0.0, 0.0),
+            &self.beautify,
+        )
+        .and_then(|img| Ok((img.width(), img.height(), encode_image(&img, ExportFormat::Webp)?)));
+
+        match rendered_res {
+            Ok((w, h, bytes)) => {
+                if let Some(code) = &self.remote_code {
+                    match MyDayClient::new(&self.config.server_url, token).and_then(|c| {
+                        c.update_by_code(code, &bytes, w, h, anns_json_opt.as_deref())
+                    }) {
+                        Ok(updated) => {
+                            if let Ok(mut cb) = Clipboard::new() {
+                                let _ = cb.set_text(updated.share_url.clone());
+                            }
+                            self.status_message =
+                                Some(format!("✓ Updated link: {}", updated.share_url));
+                            self.close_at = Some(Instant::now() + Duration::from_millis(650));
+                        }
+                        Err(e) => self.status_message = Some(format!("Update failed: {e}")),
+                    }
+                    return;
+                }
+                match save_local_capture(&self.config, &bytes, "webp", w, h, None) {
                 Ok(rec) => match MyDayClient::new(&self.config.server_url, token).and_then(|c| {
                     c.upload_screenshot(
                         &rec,
@@ -298,6 +365,7 @@ impl CapxOverlayApp {
                     Err(e) => self.status_message = Some(format!("Upload failed: {e}")),
                 },
                 Err(e) => self.status_message = Some(format!("Local save failed: {e}")),
+                }
             },
             Err(e) => self.status_message = Some(format!("Render failed: {e}")),
         }
@@ -603,11 +671,27 @@ impl eframe::App for CapxOverlayApp {
                     self.select_full_on_first_frame = false;
                     self.selection = Some(Rect::new(0.0, 0.0, screen_rect.width(), screen_rect.height()));
                 }
+                let img_to_ui_scale = if self.is_remote_editor {
+                    screen_rect.width() / self.frame.image.width().max(1) as f32
+                } else if scale > 0.0 {
+                    1.0 / scale
+                } else {
+                    1.0
+                };
                 if let Some(remote_anns) = self.pending_remote_annotations.take() {
-                    let inv_scale = if scale > 0.0 { 1.0 / scale } else { 1.0 };
                     for ann in remote_anns {
-                        self.doc.apply(EditCommand::Add(scale_annotation(&ann, inv_scale)));
+                        self.doc.apply(EditCommand::Add(scale_annotation(&ann, img_to_ui_scale)));
                     }
+                }
+                if let Some(rx) = &self.live_sync_rx {
+                    while let Ok(fresh_anns) = rx.try_recv() {
+                        self.doc.clear();
+                        for ann in fresh_anns {
+                            self.doc.apply(EditCommand::Add(scale_annotation(&ann, img_to_ui_scale)));
+                        }
+                        self.status_message = Some("↻ Synced live edits from Web".to_string());
+                    }
+                    ctx.request_repaint_after(Duration::from_millis(500));
                 }
                 let painter = ui.painter();
 
@@ -646,36 +730,38 @@ impl eframe::App for CapxOverlayApp {
                         0.0,
                         dim,
                     );
-                    // Dashed selection border (....) + corner handles
-                    let dash_stroke = egui::Stroke::new(1.5_f32, egui::Color32::WHITE);
-                    let tl = r.left_top();
-                    let tr = r.right_top();
-                    let br = r.right_bottom();
-                    let bl = r.left_bottom();
-                    for (a, b) in [(tl, tr), (tr, br), (br, bl), (bl, tl)] {
-                        painter.add(egui::Shape::dashed_line(
-                            &[a, b],
-                            dash_stroke,
-                            5.0,
-                            4.0,
-                        ));
-                    }
-                    for handle in [
-                        tl,
-                        tr,
-                        br,
-                        bl,
-                        egui::pos2(r.center().x, r.min.y),
-                        egui::pos2(r.center().x, r.max.y),
-                        egui::pos2(r.min.x, r.center().y),
-                        egui::pos2(r.max.x, r.center().y),
-                    ] {
-                        painter.circle_filled(handle, 3.5, egui::Color32::from_rgb(59, 130, 246));
-                        painter.circle_stroke(
-                            handle,
-                            3.5,
-                            egui::Stroke::new(1.0_f32, egui::Color32::WHITE),
-                        );
+                    // Dashed selection border (....) + corner handles (hidden in remote editor)
+                    if !self.is_remote_editor {
+                        let dash_stroke = egui::Stroke::new(1.5_f32, egui::Color32::WHITE);
+                        let tl = r.left_top();
+                        let tr = r.right_top();
+                        let br = r.right_bottom();
+                        let bl = r.left_bottom();
+                        for (a, b) in [(tl, tr), (tr, br), (br, bl), (bl, tl)] {
+                            painter.add(egui::Shape::dashed_line(
+                                &[a, b],
+                                dash_stroke,
+                                5.0,
+                                4.0,
+                            ));
+                        }
+                        for handle in [
+                            tl,
+                            tr,
+                            br,
+                            bl,
+                            egui::pos2(r.center().x, r.min.y),
+                            egui::pos2(r.center().x, r.max.y),
+                            egui::pos2(r.min.x, r.center().y),
+                            egui::pos2(r.max.x, r.center().y),
+                        ] {
+                            painter.circle_filled(handle, 3.5, egui::Color32::from_rgb(59, 130, 246));
+                            painter.circle_stroke(
+                                handle,
+                                3.5,
+                                egui::Stroke::new(1.0_f32, egui::Color32::WHITE),
+                            );
+                        }
                     }
 
                     // Selection dimensions pill
@@ -746,9 +832,10 @@ impl eframe::App for CapxOverlayApp {
                         } else if response.drag_stopped() {
                             self.selecting_anchor = None;
                         }
-                    } else if self.resizing_selection_handle.is_some()
-                        || (response.drag_started()
-                            && self.selection.and_then(|s| hit_selection_handle(s, p)).is_some())
+                    } else if !self.is_remote_editor
+                        && (self.resizing_selection_handle.is_some()
+                            || (response.drag_started()
+                                && self.selection.and_then(|s| hit_selection_handle(s, p)).is_some()))
                     {
                         if response.drag_started() {
                             self.resizing_selection_handle =
@@ -1204,30 +1291,53 @@ impl eframe::App for CapxOverlayApp {
                 .frame(glass_frame())
                 .fixed_pos(egui::pos2(pos.x, pos.y))
                 .show(ctx, |ui| {
+                    ui.visuals_mut().extreme_bg_color = egui::Color32::from_rgb(30, 41, 59);
                     ui.horizontal(|ui| {
-                        let resp = ui.text_edit_singleline(&mut self.pending_text_buf);
+                        let edit = egui::TextEdit::singleline(&mut self.pending_text_buf)
+                            .desired_width(180.0)
+                            .text_color(egui::Color32::WHITE);
+                        let resp = ui.add(edit);
                         resp.request_focus();
                         let enter_pressed = ui.input(|i| i.key_pressed(egui::Key::Enter));
-                        if (ui.button("OK").clicked() || enter_pressed)
+                        if (dark_pill_btn(ui, "OK", true).clicked() || enter_pressed)
                             && !self.pending_text_buf.trim().is_empty()
                         {
                             let content = std::mem::take(&mut self.pending_text_buf);
-                            self.doc.apply(EditCommand::Add(Annotation::new(
-                                AnnotationKind::Text {
-                                    position: pos,
-                                    content,
-                                    font_size: 20.0,
-                                },
-                                StrokeStyle {
-                                    color: self.active_color,
-                                    width: self.stroke_width,
-                                },
-                            )));
+                            if let Some(edit_idx) = self.pending_text_edit_idx.take()
+                                && let Some(before) = self.doc.items().get(edit_idx).cloned()
+                            {
+                                let mut after = before.clone();
+                                if let AnnotationKind::Text { content: ref mut c, .. } = after.kind
+                                {
+                                    *c = content;
+                                }
+                                self.doc.apply(EditCommand::Update { before, after });
+                            } else {
+                                let font_size = if self.stroke_width <= 2.0 {
+                                    18.0
+                                } else if self.stroke_width <= 4.0 {
+                                    28.0
+                                } else {
+                                    42.0
+                                };
+                                self.doc.apply(EditCommand::Add(Annotation::new(
+                                    AnnotationKind::Text {
+                                        position: pos,
+                                        content,
+                                        font_size,
+                                    },
+                                    StrokeStyle {
+                                        color: self.active_color,
+                                        width: self.stroke_width,
+                                    },
+                                )));
+                            }
                             self.pending_text_pos = None;
                         }
-                        if ui.button("Cancel").clicked() {
+                        if dark_pill_btn(ui, "Cancel", false).clicked() {
                             self.pending_text_buf.clear();
                             self.pending_text_pos = None;
+                            self.pending_text_edit_idx = None;
                         }
                     });
                 });
@@ -1257,6 +1367,22 @@ impl CapxOverlayApp {
                     annotation: removed,
                 });
                 self.selected_annotation_idx = None;
+                return;
+            }
+            if response.double_clicked()
+                && let Some(idx) = self
+                    .doc
+                    .items()
+                    .iter()
+                    .rposition(|a| a.hit_test(p, 10.0))
+                && let Some(Annotation {
+                    kind: AnnotationKind::Text { position, content, .. },
+                    ..
+                }) = self.doc.items().get(idx)
+            {
+                self.pending_text_pos = Some(*position);
+                self.pending_text_buf = content.clone();
+                self.pending_text_edit_idx = Some(idx);
                 return;
             }
             if response.clicked() {
@@ -1535,11 +1661,30 @@ fn draw_egui_annotation(painter: &egui::Painter, ann: &Annotation, is_selected: 
             content,
             font_size,
         } => {
+            let font = egui::FontId::proportional(*font_size);
+            for (ox, oy) in [
+                (-1.5_f32, -1.5),
+                (1.5, -1.5),
+                (-1.5, 1.5),
+                (1.5, 1.5),
+                (0.0, -2.0),
+                (0.0, 2.0),
+                (-2.0, 0.0),
+                (2.0, 0.0),
+            ] {
+                painter.text(
+                    egui::pos2(position.x + ox, position.y + oy),
+                    egui::Align2::LEFT_TOP,
+                    content,
+                    font.clone(),
+                    egui::Color32::WHITE,
+                );
+            }
             painter.text(
                 egui::pos2(position.x, position.y),
                 egui::Align2::LEFT_TOP,
                 content,
-                egui::FontId::proportional(*font_size),
+                font,
                 c,
             );
         }
