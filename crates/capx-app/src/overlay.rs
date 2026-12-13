@@ -57,6 +57,7 @@ pub struct CapxOverlayApp {
     doc: AnnotationDocument,
     active_tool: Tool,
     active_color: Color,
+    saved_color_before_highlight: Option<Color>,
     stroke_width: f32,
     beautify: BeautifyConfig,
 
@@ -104,6 +105,7 @@ impl CapxOverlayApp {
             doc: AnnotationDocument::new(),
             active_tool: Tool::Arrow,
             active_color: Color::RED,
+            saved_color_before_highlight: None,
             stroke_width: 2.0,
             beautify: BeautifyConfig::default(),
             selection: None,
@@ -946,12 +948,19 @@ impl eframe::App for CapxOverlayApp {
                                 .on_hover_text(tip)
                                 .clicked()
                             {
+                                let prev_tool = self.active_tool;
                                 self.active_tool = tool;
-                                if tool == Tool::Highlight
-                                    && (self.active_color == Color::RED
-                                        || self.active_color == Color::BLACK)
-                                {
-                                    self.active_color = Color::YELLOW;
+                                if tool == Tool::Highlight && prev_tool != Tool::Highlight {
+                                    self.saved_color_before_highlight = Some(self.active_color);
+                                    if self.active_color == Color::RED
+                                        || self.active_color == Color::BLACK
+                                    {
+                                        self.active_color = Color::YELLOW;
+                                    }
+                                } else if prev_tool == Tool::Highlight && tool != Tool::Highlight {
+                                    if let Some(prev_col) = self.saved_color_before_highlight.take() {
+                                        self.active_color = prev_col;
+                                    }
                                 }
                             }
                         }
