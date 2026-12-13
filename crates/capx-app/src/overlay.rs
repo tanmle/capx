@@ -48,6 +48,7 @@ pub struct CapxOverlayApp {
 
     // Project switcher UI
     show_project_popup: bool,
+    project_popup_pos: Option<egui::Pos2>,
     new_project_name: String,
     // Text tool inline input
     pending_text_pos: Option<Point>,
@@ -76,6 +77,7 @@ impl CapxOverlayApp {
             selected_annotation_idx: None,
             drag_last_pos: None,
             show_project_popup: false,
+            project_popup_pos: None,
             new_project_name: String::new(),
             pending_text_pos: None,
             pending_text_buf: String::new(),
@@ -697,11 +699,22 @@ impl eframe::App for CapxOverlayApp {
 
                         ui.separator();
                         let proj_label = format!("📁 {}", self.config.registry.active().name);
-                        if dark_pill_btn(ui, &proj_label, self.show_project_popup)
-                            .on_hover_text("Switch or create project")
-                            .clicked()
-                        {
+                        let proj_resp = dark_pill_btn(ui, &proj_label, self.show_project_popup)
+                            .on_hover_text("Switch or create project");
+                        if proj_resp.clicked() {
                             self.show_project_popup = !self.show_project_popup;
+                            if self.show_project_popup {
+                                let btn_rect = proj_resp.rect;
+                                let pop_w = 270.0_f32;
+                                let pop_h = 210.0_f32;
+                                let px = btn_rect.left().clamp(12.0, (screen_size.x - pop_w - 12.0).max(12.0));
+                                let py = if btn_rect.top() - pop_h - 12.0 >= 12.0 {
+                                    btn_rect.top() - pop_h - 10.0
+                                } else {
+                                    (btn_rect.bottom() + 10.0).clamp(12.0, (screen_size.y - pop_h - 12.0).max(12.0))
+                                };
+                                self.project_popup_pos = Some(egui::pos2(px, py));
+                            }
                         }
 
                         ui.separator();
@@ -736,11 +749,30 @@ impl eframe::App for CapxOverlayApp {
         }
 
         if self.show_project_popup {
+            let pop_pos = self.project_popup_pos.unwrap_or(egui::pos2(24.0, 24.0));
             egui::Window::new("Select or Create Project")
+                .title_bar(false)
                 .collapsible(false)
                 .resizable(false)
                 .frame(glass_frame())
+                .fixed_pos(pop_pos)
                 .show(ctx, |ui| {
+                    ui.set_min_width(240.0);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new("Project")
+                                .strong()
+                                .size(13.0)
+                                .color(egui::Color32::WHITE),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if dark_pill_btn(ui, "✕", false).clicked() {
+                                self.show_project_popup = false;
+                            }
+                        });
+                    });
+                    ui.separator();
+
                     let slugs: Vec<(String, String)> = self
                         .config
                         .registry
@@ -748,18 +780,52 @@ impl eframe::App for CapxOverlayApp {
                         .iter()
                         .map(|p| (p.slug.clone(), p.name.clone()))
                         .collect();
-                    for (slug, name) in slugs {
-                        let is_active = self.config.registry.active_slug == slug;
-                        if ui.selectable_label(is_active, &name).clicked() {
-                            self.config.registry.set_active(&slug);
-                            let _ = self.config.save(&AppConfig::default_config_path());
-                            self.show_project_popup = false;
+
+                    egui::ScrollArea::vertical().max_height(150.0).show(ui, |ui| {
+                        for (slug, name) in slugs {
+                            let is_active = self.config.registry.active_slug == slug;
+                            let label = if is_active {
+                                format!("✓ {name}")
+                            } else {
+                                format!("  {name}")
+                            };
+                            let btn = egui::Button::new(
+                                egui::RichText::new(label).color(if is_active {
+                                    egui::Color32::WHITE
+                                } else {
+                                    egui::Color32::from_rgb(226, 232, 240)
+                                }),
+                            )
+                            .min_size(egui::vec2(228.0, 28.0))
+                            .fill(if is_active {
+                                egui::Color32::from_rgb(37, 99, 235)
+                            } else {
+                                egui::Color32::from_rgb(30, 41, 59)
+                            })
+                            .corner_radius(6.0);
+                            if ui.add(btn).clicked() {
+                                self.config.registry.set_active(&slug);
+                                let _ = self.config.save(&AppConfig::default_config_path());
+                                self.show_project_popup = false;
+                            }
                         }
-                    }
+                    });
+
                     ui.separator();
                     ui.horizontal(|ui| {
-                        ui.text_edit_singleline(&mut self.new_project_name);
-                        if ui.button("+ Create").clicked() && !self.new_project_name.trim().is_empty()
+                        let edit = egui::TextEdit::singleline(&mut self.new_project_name)
+                            .hint_text("New project name...")
+                            .desired_width(155.0)
+                            .text_color(egui::Color32::WHITE);
+                        let resp = ui.add(edit);
+                        let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        let create_btn = egui::Button::new(
+                            egui::RichText::new("+ Create").color(egui::Color32::WHITE),
+                        )
+                        .fill(egui::Color32::from_rgb(16, 185, 129))
+                        .corner_radius(6.0);
+                        if (ui.add(create_btn).clicked() || enter)
+                            && !self.new_project_name.trim().is_empty()
                         {
                             let name = self.new_project_name.trim().to_string();
                             self.config.registry.add_or_select_local(&name);
