@@ -37,10 +37,11 @@ impl Default for BeautifyConfig {
     fn default() -> Self {
         Self {
             enabled: false,
-            padding: 32,
+            padding: 48,
             corner_radius: 14.0,
-            background_start: Color::rgb(99, 102, 241),
-            background_end: Color::rgb(236, 72, 153),
+            // Deep Aurora Slate -> Indigo -> Ocean Teal (modern CleanShot/Shots.so look)
+            background_start: Color::rgb(15, 23, 42),
+            background_end: Color::rgb(30, 58, 138),
         }
     }
 }
@@ -355,14 +356,20 @@ fn apply_beautify(img: &RgbaImage, cfg: &BeautifyConfig) -> Result<RgbaImage, Re
     let out_h = img.height() + pad * 2;
     let mut canvas = RgbaImage::new(out_w, out_h);
 
-    // 1. Smooth diagonal gradient backdrop (Shots.so / CleanShot style)
+    // 1. Smooth multi-stop diagonal aurora backdrop (Shots.so / CleanShot style)
     let denom = (out_w + out_h).max(1) as f32;
+    let mid = Color::rgb(49, 46, 129);
     for y in 0..out_h {
         for x in 0..out_w {
             let t = ((x + y) as f32 / denom).clamp(0.0, 1.0);
-            let r = lerp(cfg.background_start.r, cfg.background_end.r, t);
-            let g = lerp(cfg.background_start.g, cfg.background_end.g, t);
-            let b = lerp(cfg.background_start.b, cfg.background_end.b, t);
+            let (c0, c1, local_t) = if t < 0.55 {
+                (cfg.background_start, mid, t / 0.55)
+            } else {
+                (mid, cfg.background_end, (t - 0.55) / 0.45)
+            };
+            let r = lerp(c0.r, c1.r, local_t);
+            let g = lerp(c0.g, c1.g, local_t);
+            let b = lerp(c0.b, c1.b, local_t);
             canvas.put_pixel(x, y, image::Rgba([r, g, b, 255]));
         }
     }

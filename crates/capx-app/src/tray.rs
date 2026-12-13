@@ -4,7 +4,7 @@ use std::process::Command;
 use capx_sync::AppConfig;
 use global_hotkey::hotkey::{Code, HotKey, Modifiers};
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
-use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem};
+use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuId, MenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 use winit::application::ApplicationHandler;
 use winit::event::WindowEvent;
@@ -25,6 +25,7 @@ struct TrayApp {
     prt_hotkey_id: u32,
     capture_id: MenuId,
     open_folder_id: MenuId,
+    autostart_item: CheckMenuItem,
     update_id: MenuId,
     quit_id: MenuId,
     save_root: PathBuf,
@@ -50,6 +51,11 @@ impl ApplicationHandler<UserEvent> for TrayApp {
                     spawn_capture_process();
                 } else if m.id == self.open_folder_id {
                     open_folder(&self.save_root);
+                } else if m.id == self.autostart_item.id() {
+                    let target = self.autostart_item.is_checked();
+                    if crate::autostart::set_enabled(target).is_err() {
+                        self.autostart_item.set_checked(!target);
+                    }
                 } else if m.id == self.update_id {
                     spawn_subcommand("update");
                 } else if m.id == self.quit_id {
@@ -81,11 +87,18 @@ pub fn run_tray_daemon() -> anyhow::Result<()> {
         None,
     );
     let open_folder_item = MenuItem::new("Open Captures Folder", true, None);
+    let autostart_item = CheckMenuItem::new(
+        "Launch at Login",
+        true,
+        crate::autostart::is_enabled(),
+        None,
+    );
     let update_item = MenuItem::new("Check for Updates", true, None);
     let quit_item = MenuItem::new("Quit CapX", true, None);
     menu.append(&capture_item)?;
     menu.append(&project_item)?;
     menu.append(&open_folder_item)?;
+    menu.append(&autostart_item)?;
     menu.append(&update_item)?;
     menu.append(&quit_item)?;
 
@@ -123,6 +136,7 @@ pub fn run_tray_daemon() -> anyhow::Result<()> {
         prt_hotkey_id: prt_hotkey.id(),
         capture_id: capture_item.id().clone(),
         open_folder_id: open_folder_item.id().clone(),
+        autostart_item,
         update_id: update_item.id().clone(),
         quit_id: quit_item.id().clone(),
         save_root: cfg.save_root,
@@ -163,22 +177,47 @@ fn open_folder(path: &std::path::Path) {
 }
 
 fn build_tray_icon() -> anyhow::Result<Icon> {
-    let size = 32u32;
+    let size = 64u32;
     let mut rgba = vec![0u8; (size * size * 4) as usize];
+    let center = (size as f32 - 1.0) * 0.5;
+    let corner_r = 14.0_f32;
+
     for y in 0..size {
         for x in 0..size {
+            let fx = x as f32;
+            let fy = y as f32;
             let idx = ((y * size + x) * 4) as usize;
-            let border = x < 4 || x >= size - 4 || y < 4 || y >= size - 4;
-            if border {
-                rgba[idx] = 59;
-                rgba[idx + 1] = 130;
-                rgba[idx + 2] = 246;
+
+            // Rounded square badge mask
+            let cx = fx.clamp(corner_r, size as f32 - 1.0 - corner_r);
+            let cy = fy.clamp(corner_r, size as f32 - 1.0 - corner_r);
+            let dist_corner = ((fx - cx).powi(2) + (fy - cy).powi(2)).sqrt();
+            if dist_corner > corner_r {
+                continue;
+            }
+
+            // Viewfinder corner brackets (indigo -> emerald gradient)
+            let in_pad = fx >= 13.0 && fx <= 50.0 && fy >= 13.0 && fy <= 50.0;
+            let on_edge = fx <= 18.0 || fx >= 45.0 || fy <= 18.0 || fy >= 45.0;
+            let in_arm = (fx <= 26.0 || fx >= 37.0) && (fy <= 26.0 || fy >= 37.0);
+            let is_bracket = in_pad && on_edge && in_arm;
+
+            // Center glowing aperture dot
+            let dist_center = ((fx - center).powi(2) + (fy - center).powi(2)).sqrt();
+            let is_lens = dist_center <= 7.5;
+
+            if is_bracket || is_lens {
+                let t = ((fx + fy) / (size as f32 * 2.0)).clamp(0.0, 1.0);
+                rgba[idx] = (129.0 + (34.0 - 129.0) * t) as u8;
+                rgba[idx + 1] = (140.0 + (197.0 - 140.0) * t) as u8;
+                rgba[idx + 2] = (248.0 + (94.0 - 248.0) * t) as u8;
                 rgba[idx + 3] = 255;
             } else {
+                // Deep obsidian slate background
                 rgba[idx] = 15;
                 rgba[idx + 1] = 23;
                 rgba[idx + 2] = 42;
-                rgba[idx + 3] = 230;
+                rgba[idx + 3] = 248;
             }
         }
     }

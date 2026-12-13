@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod autostart;
 mod overlay;
 mod tray;
 
@@ -55,6 +56,18 @@ enum Commands {
     },
     /// Register capx:// custom URL protocol on this OS
     RegisterProtocol,
+    /// Configure CapX to launch automatically on Windows/macOS login
+    Autostart {
+        #[command(subcommand)]
+        action: AutostartAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum AutostartAction {
+    Enable,
+    Disable,
+    Status,
 }
 
 #[derive(Subcommand)]
@@ -205,6 +218,26 @@ fn main() -> anyhow::Result<()> {
             register_url_protocol()?;
             println!("Registered capx:// URL protocol.");
         }
+        Commands::Autostart { action } => match action {
+            AutostartAction::Enable => {
+                autostart::set_enabled(true)?;
+                println!("Enabled CapX launch at login.");
+            }
+            AutostartAction::Disable => {
+                autostart::set_enabled(false)?;
+                println!("Disabled CapX launch at login.");
+            }
+            AutostartAction::Status => {
+                println!(
+                    "Launch at login: {}",
+                    if autostart::is_enabled() {
+                        "enabled"
+                    } else {
+                        "disabled"
+                    }
+                );
+            }
+        },
     }
 
     Ok(())

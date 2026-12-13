@@ -253,6 +253,26 @@ impl CapxOverlayApp {
     }
 }
 
+fn dark_icon_btn(ui: &mut egui::Ui, icon: &str, active: bool) -> egui::Response {
+    let btn = egui::Button::new(
+        egui::RichText::new(icon)
+            .size(14.0)
+            .color(if active {
+                egui::Color32::WHITE
+            } else {
+                egui::Color32::from_rgb(226, 232, 240)
+            }),
+    )
+    .min_size(egui::vec2(30.0, 26.0))
+    .fill(if active {
+        egui::Color32::from_rgb(37, 99, 235)
+    } else {
+        egui::Color32::from_rgb(30, 41, 59)
+    })
+    .corner_radius(6.0);
+    ui.add(btn)
+}
+
 fn dark_pill_btn(ui: &mut egui::Ui, label: &str, active: bool) -> egui::Response {
     let btn = egui::Button::new(
         egui::RichText::new(label).color(if active {
@@ -530,84 +550,50 @@ impl eframe::App for CapxOverlayApp {
                 });
         }
 
-        // 6. Lightshot-style Floating Toolbar docked around the selection box
+        // 6. Lightshot-style L-shaped Toolbars:
+        //    - Vertical Right Bar: Drawing tools, Stroke S/M/L, Color swatches
+        //    - Horizontal Bottom Bar: Undo/Redo, Beautify, Project, Copy, Save, Upload
         if let Some(sel) = self.selection
             && self.selecting_anchor.is_none()
         {
             let screen_size = ctx.screen_rect().size();
-            let est_w = 820.0_f32.min(screen_size.x - 24.0);
-            let est_h = 46.0_f32;
-            let bar_x = (sel.right() - est_w)
-                .max(sel.x)
-                .clamp(12.0, (screen_size.x - est_w - 12.0).max(12.0));
-            let bar_y = if sel.bottom() + est_h + 14.0 <= screen_size.y {
-                sel.bottom() + 10.0
-            } else if sel.y - est_h - 14.0 >= 12.0 {
-                sel.y - est_h - 10.0
-            } else {
-                (sel.bottom() - est_h - 12.0).clamp(12.0, screen_size.y - est_h - 12.0)
-            };
 
-            egui::Window::new("CapX Toolbar")
+            // 6a. Vertical Right Toolbar (tools + sizes + colors)
+            let v_est_w = 50.0_f32;
+            let v_est_h = 420.0_f32;
+            let v_x = if sel.right() + v_est_w + 14.0 <= screen_size.x {
+                sel.right() + 10.0
+            } else if sel.x - v_est_w - 14.0 >= 12.0 {
+                sel.x - v_est_w - 10.0
+            } else {
+                (sel.right() - v_est_w - 10.0).clamp(12.0, screen_size.x - v_est_w - 12.0)
+            };
+            let v_y = sel.y.clamp(12.0, (screen_size.y - v_est_h - 68.0).max(12.0));
+
+            egui::Window::new("CapX Tools")
                 .title_bar(false)
                 .resizable(false)
                 .frame(glass_frame())
-                .fixed_pos(egui::pos2(bar_x, bar_y))
+                .fixed_pos(egui::pos2(v_x, v_y))
                 .show(ctx, |ui| {
-                    ui.style_mut().spacing.item_spacing = egui::vec2(5.0, 4.0);
-                    ui.horizontal(|ui| {
-                        for (tool, label) in [
-                            (Tool::Select, "Select"),
-                            (Tool::Arrow, "Arrow"),
-                            (Tool::Rect, "Rect"),
-                            (Tool::Ellipse, "Circle"),
-                            (Tool::Freehand, "Pen"),
-                            (Tool::Highlight, "Mark"),
-                            (Tool::Blur, "Blur"),
-                            (Tool::Pixelate, "Mosaic"),
-                            (Tool::StepCounter, "123"),
-                            (Tool::Text, "Text"),
+                    ui.style_mut().spacing.item_spacing = egui::vec2(4.0, 4.0);
+                    ui.vertical_centered(|ui| {
+                        for (tool, icon, tip) in [
+                            (Tool::Select, "↖", "Select / Move / Right-click Delete"),
+                            (Tool::Arrow, "↗", "Arrow"),
+                            (Tool::Rect, "□", "Rect"),
+                            (Tool::Ellipse, "○", "Circle"),
+                            (Tool::Freehand, "✎", "Pen"),
+                            (Tool::Highlight, "🖍", "Highlight"),
+                            (Tool::Blur, "💧", "Blur"),
+                            (Tool::Pixelate, "▦", "Mosaic"),
+                            (Tool::StepCounter, "①", "Step"),
+                            (Tool::Text, "T", "Text"),
                         ] {
-                            if dark_pill_btn(ui, label, self.active_tool == tool).clicked() {
-                                self.active_tool = tool;
-                            }
-                        }
-
-                        ui.separator();
-
-                        // Color swatches (with visible ring on dark background)
-                        for col in [
-                            Color::RED,
-                            Color::YELLOW,
-                            Color::GREEN,
-                            Color::BLUE,
-                            Color::WHITE,
-                            Color::BLACK,
-                        ] {
-                            let is_cur = self.active_color == col;
-                            let (rect, resp) = ui.allocate_exact_size(
-                                egui::vec2(16.0, 16.0),
-                                egui::Sense::click(),
-                            );
-                            ui.painter().circle_filled(
-                                rect.center(),
-                                if is_cur { 7.0 } else { 5.5 },
-                                egui::Color32::from_rgb(col.r, col.g, col.b),
-                            );
-                            ui.painter().circle_stroke(
-                                rect.center(),
-                                if is_cur { 8.0 } else { 6.0 },
-                                egui::Stroke::new(
-                                    if is_cur { 1.8_f32 } else { 1.0_f32 },
-                                    if is_cur {
-                                        egui::Color32::WHITE
-                                    } else {
-                                        egui::Color32::from_rgb(100, 116, 139)
-                                    },
-                                ),
-                            );
+                            let resp = dark_icon_btn(ui, icon, self.active_tool == tool)
+                                .on_hover_text(tip);
                             if resp.clicked() {
-                                self.active_color = col;
+                                self.active_tool = tool;
                             }
                         }
 
@@ -616,48 +602,133 @@ impl eframe::App for CapxOverlayApp {
                         // Stroke width presets (S = 2, M = 4, L = 7)
                         for (w, lbl) in [(2.0_f32, "S"), (4.0_f32, "M"), (7.0_f32, "L")] {
                             let active = (self.stroke_width - w).abs() < 0.5;
-                            if dark_pill_btn(ui, lbl, active).clicked() {
+                            if dark_icon_btn(ui, lbl, active)
+                                .on_hover_text(format!("Stroke {lbl}"))
+                                .clicked()
+                            {
                                 self.stroke_width = w;
                             }
                         }
 
                         ui.separator();
+
+                        // Color swatches (2 columns x 3 rows)
+                        for row in [
+                            [Color::RED, Color::YELLOW],
+                            [Color::GREEN, Color::BLUE],
+                            [Color::WHITE, Color::BLACK],
+                        ] {
+                            ui.horizontal(|ui| {
+                                for col in row {
+                                    let is_cur = self.active_color == col;
+                                    let (rect, resp) = ui.allocate_exact_size(
+                                        egui::vec2(15.0, 15.0),
+                                        egui::Sense::click(),
+                                    );
+                                    ui.painter().circle_filled(
+                                        rect.center(),
+                                        if is_cur { 6.5 } else { 5.0 },
+                                        egui::Color32::from_rgb(col.r, col.g, col.b),
+                                    );
+                                    ui.painter().circle_stroke(
+                                        rect.center(),
+                                        if is_cur { 7.5 } else { 5.5 },
+                                        egui::Stroke::new(
+                                            if is_cur { 1.8_f32 } else { 1.0_f32 },
+                                            if is_cur {
+                                                egui::Color32::WHITE
+                                            } else {
+                                                egui::Color32::from_rgb(100, 116, 139)
+                                            },
+                                        ),
+                                    );
+                                    if resp.clicked() {
+                                        self.active_color = col;
+                                    }
+                                }
+                            });
+                        }
+                    });
+                });
+
+            // 6b. Horizontal Bottom Action Bar
+            let h_est_w = 480.0_f32.min(screen_size.x - 24.0);
+            let h_est_h = 44.0_f32;
+            let h_x = (sel.right() - h_est_w)
+                .max(sel.x)
+                .clamp(12.0, (screen_size.x - h_est_w - 12.0).max(12.0));
+            let h_y = if sel.bottom() + h_est_h + 14.0 <= screen_size.y {
+                sel.bottom() + 10.0
+            } else if sel.y - h_est_h - 14.0 >= 12.0 {
+                sel.y - h_est_h - 10.0
+            } else {
+                (sel.bottom() - h_est_h - 12.0).clamp(12.0, screen_size.y - h_est_h - 12.0)
+            };
+
+            egui::Window::new("CapX Actions")
+                .title_bar(false)
+                .resizable(false)
+                .frame(glass_frame())
+                .fixed_pos(egui::pos2(h_x, h_y))
+                .show(ctx, |ui| {
+                    ui.style_mut().spacing.item_spacing = egui::vec2(5.0, 4.0);
+                    ui.horizontal(|ui| {
+                        if dark_pill_btn(ui, "↶", false).on_hover_text("Undo (Ctrl+Z)").clicked()
+                        {
+                            self.doc.undo();
+                        }
+                        if dark_pill_btn(ui, "↷", false).on_hover_text("Redo (Ctrl+Y)").clicked()
+                        {
+                            self.doc.redo();
+                        }
                         if self.selected_annotation_idx.is_some()
-                            && dark_pill_btn(ui, "Del", false).clicked()
+                            && dark_pill_btn(ui, "🗑", false)
+                                .on_hover_text("Delete selected")
+                                .clicked()
                         {
                             self.delete_selected_annotation();
                         }
-                        if dark_pill_btn(ui, "Undo", false).clicked() {
-                            self.doc.undo();
-                        }
-                        if dark_pill_btn(ui, "Redo", false).clicked() {
-                            self.doc.redo();
-                        }
-                        if dark_pill_btn(ui, "✨ Beautify", self.beautify.enabled).clicked() {
+                        if dark_pill_btn(ui, "✨", self.beautify.enabled)
+                            .on_hover_text("Beautify (rounded + shadow + aurora)")
+                            .clicked()
+                        {
                             self.beautify.enabled = !self.beautify.enabled;
                         }
 
                         ui.separator();
                         let proj_label = format!("📁 {}", self.config.registry.active().name);
-                        if dark_pill_btn(ui, &proj_label, self.show_project_popup).clicked() {
+                        if dark_pill_btn(ui, &proj_label, self.show_project_popup)
+                            .on_hover_text("Switch or create project")
+                            .clicked()
+                        {
                             self.show_project_popup = !self.show_project_popup;
                         }
 
                         ui.separator();
-                        if dark_pill_btn(ui, "Copy", false).clicked() && self.copy_to_clipboard(scale)
+                        if dark_pill_btn(ui, "📋 Copy", false)
+                            .on_hover_text("Copy to clipboard (Ctrl+C)")
+                            .clicked()
+                            && self.copy_to_clipboard(scale)
                         {
                             self.status_message = Some("✓ Copied image to clipboard!".to_string());
                             self.close_at = Some(Instant::now() + Duration::from_millis(500));
                         }
-                        if dark_pill_btn(ui, "Save", false).clicked() {
+                        if dark_pill_btn(ui, "💾 Save", false)
+                            .on_hover_text("Save locally (Ctrl+S)")
+                            .clicked()
+                        {
                             self.save_local(scale);
                         }
                         let upload_btn = egui::Button::new(
-                            egui::RichText::new("Upload ↗").color(egui::Color32::WHITE),
+                            egui::RichText::new("☁ Upload").color(egui::Color32::WHITE),
                         )
                         .fill(egui::Color32::from_rgb(16, 185, 129))
                         .corner_radius(6.0);
-                        if ui.add(upload_btn).clicked() {
+                        if ui
+                            .add(upload_btn)
+                            .on_hover_text("Upload to myday.io.vn (Ctrl+U)")
+                            .clicked()
+                        {
                             self.upload_to_myday(scale);
                         }
                     });
