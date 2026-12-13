@@ -199,9 +199,21 @@ fn main() -> anyhow::Result<()> {
 
 fn run_overlay(cfg: AppConfig) -> anyhow::Result<()> {
     let frame = capture_primary_monitor()?;
+    let scale = if frame.monitor.scale_factor > 0.0 {
+        frame.monitor.scale_factor
+    } else {
+        1.0
+    };
+    let logical_w = frame.image.width() as f32 / scale;
+    let logical_h = frame.image.height() as f32 / scale;
+    let pos_x = frame.monitor.x as f32 / scale;
+    let pos_y = frame.monitor.y as f32 / scale;
+
+    // Borderless window sized to the desktop avoids Windows DWM exclusive-fullscreen flicker.
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_fullscreen(true)
+            .with_position([pos_x, pos_y])
+            .with_inner_size([logical_w, logical_h])
             .with_decorations(false)
             .with_always_on_top(),
         ..Default::default()

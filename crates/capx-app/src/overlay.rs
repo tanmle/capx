@@ -4,6 +4,7 @@ use arboard::{Clipboard, ImageData};
 use capx_capture::CapturedFrame;
 use capx_core::{
     Annotation, AnnotationDocument, AnnotationKind, Color, EditCommand, Point, Rect, StrokeStyle,
+    skitch_arrow_polygon,
 };
 use capx_render::{BeautifyConfig, ExportFormat, encode_image, render_composite};
 use capx_sync::{AppConfig, MyDayClient, save_local_capture, update_capture_urls};
@@ -113,7 +114,7 @@ impl CapxOverlayApp {
         Ok(rendered)
     }
 
-    fn copy_to_clipboard(&mut self, scale: f32) {
+    fn copy_to_clipboard(&mut self, scale: f32) -> bool {
         match self.render_selected_region(scale) {
             Ok(img) => {
                 let (w, h) = img.dimensions();
@@ -125,10 +126,26 @@ impl CapxOverlayApp {
                     };
                     if cb.set_image(data).is_ok() {
                         self.status_message = Some("Copied image to clipboard".to_string());
+                        return true;
                     }
                 }
+                false
             }
-            Err(e) => self.status_message = Some(format!("Copy failed: {e}")),
+            Err(e) => {
+                self.status_message = Some(format!("Copy failed: {e}"));
+                false
+            }
+        }
+    }
+
+    fn delete_selected_annotation(&mut self) {
+        if let Some(idx) = self.selected_annotation_idx.take()
+            && let Some(removed) = self.doc.items().get(idx).cloned()
+        {
+            self.doc.apply(EditCommand::Delete {
+                index: idx,
+                annotation: removed,
+            });
         }
     }
 
@@ -255,8 +272,16 @@ impl eframe::App for CapxOverlayApp {
                 }
             });
 
-            if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::C)) {
-                self.copy_to_clipboard(scale);
+            if ctx.input(|i| i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace))
+            {
+                self.delete_selected_annotation();
+            }
+
+            if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::C))
+                && self.copy_to_clipboard(scale)
+            {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                return;
             }
             if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::S)) {
                 self.save_local(scale);
@@ -309,12 +334,37 @@ impl eframe::App for CapxOverlayApp {
                         0.0,
                         dim,
                     );
-                    painter.rect_stroke(
-                        r,
-                        0.0,
-                        egui::Stroke::new(1.5_f32, egui::Color32::from_rgb(59, 130, 246)),
-                        egui::StrokeKind::Outside,
-                    );
+                    // Dashed selection border (....) + corner handles
+                    let dash_stroke = egui::Stroke::new(1.5_f32, egui::Color32::WHITE);
+                    let tl = r.left_top();
+                    let tr = r.right_top();
+                    let br = r.right_bottom();
+                    let bl = r.left_bottom();
+                    for (a, b) in [(tl, tr), (tr, br), (br, bl), (bl, tl)] {
+                        painter.add(egui::Shape::dashed_line(
+                            &[a, b],
+                            dash_stroke,
+                            5.0,
+                            4.0,
+                        ));
+                    }
+                    for handle in [
+                        tl,
+                        tr,
+                        br,
+                        bl,
+                        egui::pos2(r.center().x, r.min.y),
+                        egui::pos2(r.center().x, r.max.y),
+                        egui::pos2(r.min.x, r.center().y),
+                        egui::pos2(r.max.x, r.center().y),
+                    ] {
+                        painter.circle_filled(handle, 3.5, egui::Color32::from_rgb(59, 130, 246));
+                        painter.circle_stroke(
+                            handle,
+                            3.5,
+                            egui::Stroke::new(1.0_f32, egui::Color32::WHITE),
+                        );
+                    }
 
                     // Selection dimensions pill
                     let phys_w = (sel.width * scale).round() as u32;
@@ -337,6 +387,26 @@ impl eframe::App for CapxOverlayApp {
                     }
                 } else {
                     painter.rect_filled(screen_rect, 0.0, egui::Color32::from_black_alpha(110));
+                    // "Select area" hint pill
+                    let hint_pos = egui::pos2(screen_rect.center().x - 125.0, 28.0);
+                    painter.rect_filled(
+                        egui::Rect::from_min_size(hint_pos, egui::vec2(250.0, 32.0)),
+                        16.0,
+                        egui::Color32::from_rgba_unmultiplied(15, 23, 42, 235),
+                    );
+                    painter.rect_stroke(
+                        egui::Rect::from_min_size(hint_pos, egui::vec2(250.0, 32.0)),
+                        16.0,
+                        egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(51, 65, 85)),
+                        egui::StrokeKind::Inside,
+                    );
+                    painter.text(
+                        egui::pos2(screen_rect.center().x, 44.0),
+                        egui::Align2::CENTER_CENTER,
+                        "Select area  •  Drag to capture",
+                        egui::FontId::proportional(13.0),
+                        egui::Color32::WHITE,
+                    );
                 }
 
                 // 3. Draw committed vector annotations
@@ -499,6 +569,11 @@ impl eframe::App for CapxOverlayApp {
                         }
 
                         ui.separator();
+                        if self.selected_annotation_idx.is_some()
+                            && ui.button("Del").clicked()
+                        {
+                            self.delete_selected_annotation();
+                        }
                         if ui.button("Undo").clicked() {
                             self.doc.undo();
                         }
@@ -514,8 +589,8 @@ impl eframe::App for CapxOverlayApp {
                         }
 
                         ui.separator();
-                        if ui.button("Copy").clicked() {
-                            self.copy_to_clipboard(scale);
+                        if ui.button("Copy").clicked() && self.copy_to_clipboard(scale) {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                         }
                         if ui.button("Save").clicked() {
                             self.save_local(scale);
@@ -614,6 +689,29 @@ impl CapxOverlayApp {
         };
 
         if self.active_tool == Tool::Select {
+            if response.secondary_clicked()
+                && let Some(pos) = response.interact_pointer_pos()
+                && let Some(idx) = self
+                    .doc
+                    .items()
+                    .iter()
+                    .rposition(|a| a.hit_test(Point::new(pos.x, pos.y), 8.0))
+                && let Some(removed) = self.doc.items().get(idx).cloned()
+            {
+                self.doc.apply(EditCommand::Delete {
+                    index: idx,
+                    annotation: removed,
+                });
+                self.selected_annotation_idx = None;
+                return;
+            }
+            if response.clicked() {
+                self.selected_annotation_idx = self
+                    .doc
+                    .items()
+                    .iter()
+                    .rposition(|a| a.hit_test(p, 8.0));
+            }
             if response.drag_started() {
                 self.selected_annotation_idx = self
                     .doc
@@ -746,37 +844,37 @@ fn draw_egui_annotation(painter: &egui::Painter, ann: &Annotation, is_selected: 
             painter.line_segment([egui::pos2(start.x, start.y), egui::pos2(end.x, end.y)], stroke);
         }
         AnnotationKind::Arrow { start, end } => {
-            let p0 = egui::pos2(start.x, start.y);
-            let p1 = egui::pos2(end.x, end.y);
-            painter.line_segment([p0, p1], stroke);
-
-            let angle = (end.y - start.y).atan2(end.x - start.x);
-            let head_len = (ann.style.width * 4.5).max(12.0);
-            let wing = 0.45_f32;
-            let w1 = egui::pos2(
-                end.x - head_len * (angle - wing).cos(),
-                end.y - head_len * (angle - wing).sin(),
-            );
-            let w2 = egui::pos2(
-                end.x - head_len * (angle + wing).cos(),
-                end.y - head_len * (angle + wing).sin(),
-            );
-            painter.add(egui::Shape::convex_polygon(
-                vec![p1, w1, w2],
-                c,
-                egui::Stroke::NONE,
-            ));
+            if let Some(poly) = skitch_arrow_polygon(*start, *end, ann.style.width) {
+                let pts: Vec<egui::Pos2> = poly.iter().map(|p| egui::pos2(p.x, p.y)).collect();
+                painter.add(egui::Shape::convex_polygon(
+                    pts,
+                    c,
+                    egui::Stroke::new(2.0_f32, egui::Color32::WHITE),
+                ));
+            }
         }
         AnnotationKind::Rect { rect, .. } => {
             let r = egui::Rect::from_min_size(
                 egui::pos2(rect.x, rect.y),
                 egui::vec2(rect.width, rect.height),
             );
-            painter.rect_stroke(r, 0.0, stroke, egui::StrokeKind::Middle);
+            painter.rect_stroke(
+                r,
+                4.0,
+                egui::Stroke::new(stroke.width + 2.5, egui::Color32::from_white_alpha(200)),
+                egui::StrokeKind::Middle,
+            );
+            painter.rect_stroke(r, 4.0, stroke, egui::StrokeKind::Middle);
         }
         AnnotationKind::Ellipse { rect, .. } => {
             let center = egui::pos2(rect.x + rect.width * 0.5, rect.y + rect.height * 0.5);
-            painter.circle_stroke(center, rect.width.min(rect.height) * 0.5, stroke);
+            let radius = rect.width.min(rect.height) * 0.5;
+            painter.circle_stroke(
+                center,
+                radius,
+                egui::Stroke::new(stroke.width + 2.5, egui::Color32::from_white_alpha(200)),
+            );
+            painter.circle_stroke(center, radius, stroke);
         }
         AnnotationKind::Highlight { rect } => {
             let r = egui::Rect::from_min_size(

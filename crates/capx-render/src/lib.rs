@@ -2,7 +2,7 @@ use std::io::Cursor;
 use std::path::Path;
 
 use ab_glyph::{Font, FontArc, PxScale, ScaleFont};
-use capx_core::{Annotation, AnnotationKind, Color, Point, Rect};
+use capx_core::{Annotation, AnnotationKind, Color, Point, Rect, skitch_arrow_polygon};
 use image::{ImageFormat, RgbaImage};
 use thiserror::Error;
 use tiny_skia::{
@@ -176,34 +176,27 @@ fn draw_annotation(pixmap: &mut Pixmap, ann: &Annotation, offset: Point) {
             }
         }
         AnnotationKind::Arrow { start, end } => {
-            let sx = start.x - offset.x;
-            let sy = start.y - offset.y;
-            let ex = end.x - offset.x;
-            let ey = end.y - offset.y;
-
-            let mut pb = PathBuilder::new();
-            pb.move_to(sx, sy);
-            pb.line_to(ex, ey);
-            if let Some(path) = pb.finish() {
-                pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
-            }
-
-            // Arrowhead wings
-            let angle = (ey - sy).atan2(ex - sx);
-            let head_len = (ann.style.width * 4.5).max(12.0);
-            let wing_angle = 0.45_f32;
-            let x1 = ex - head_len * (angle - wing_angle).cos();
-            let y1 = ey - head_len * (angle - wing_angle).sin();
-            let x2 = ex - head_len * (angle + wing_angle).cos();
-            let y2 = ey - head_len * (angle + wing_angle).sin();
-
-            let mut head = PathBuilder::new();
-            head.move_to(ex, ey);
-            head.line_to(x1, y1);
-            head.line_to(x2, y2);
-            head.close();
-            if let Some(path) = head.finish() {
-                pixmap.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
+            let s = Point::new(start.x - offset.x, start.y - offset.y);
+            let e = Point::new(end.x - offset.x, end.y - offset.y);
+            if let Some(poly) = skitch_arrow_polygon(s, e, ann.style.width) {
+                let mut pb = PathBuilder::new();
+                pb.move_to(poly[0].x, poly[0].y);
+                for pt in &poly[1..] {
+                    pb.line_to(pt.x, pt.y);
+                }
+                pb.close();
+                if let Some(path) = pb.finish() {
+                    // Skitch-style white outer halo for contrast on any background
+                    let halo = to_skia_paint(Color::WHITE);
+                    let halo_stroke = Stroke {
+                        width: (ann.style.width * 0.9).max(2.5),
+                        line_cap: LineCap::Round,
+                        line_join: LineJoin::Round,
+                        ..Stroke::default()
+                    };
+                    pixmap.stroke_path(&path, &halo, &halo_stroke, Transform::identity(), None);
+                    pixmap.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
+                }
             }
         }
         AnnotationKind::Rect { rect, filled } => {
@@ -215,6 +208,14 @@ fn draw_annotation(pixmap: &mut Pixmap, ann: &Annotation, offset: Point) {
                 if *filled {
                     pixmap.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
                 } else {
+                    let halo = to_skia_paint(Color::rgba(255, 255, 255, 210));
+                    let halo_stroke = Stroke {
+                        width: stroke.width + 2.5,
+                        line_cap: LineCap::Round,
+                        line_join: LineJoin::Round,
+                        ..Stroke::default()
+                    };
+                    pixmap.stroke_path(&path, &halo, &halo_stroke, Transform::identity(), None);
                     pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
                 }
             }
@@ -228,6 +229,14 @@ fn draw_annotation(pixmap: &mut Pixmap, ann: &Annotation, offset: Point) {
                 if *filled {
                     pixmap.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
                 } else {
+                    let halo = to_skia_paint(Color::rgba(255, 255, 255, 210));
+                    let halo_stroke = Stroke {
+                        width: stroke.width + 2.5,
+                        line_cap: LineCap::Round,
+                        line_join: LineJoin::Round,
+                        ..Stroke::default()
+                    };
+                    pixmap.stroke_path(&path, &halo, &halo_stroke, Transform::identity(), None);
                     pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
                 }
             }
@@ -437,8 +446,8 @@ mod tests {
         let out = render_composite(&base, &[arrow], Point::new(0.0, 0.0), &BeautifyConfig::default())
             .unwrap();
         assert_eq!(out.dimensions(), (200, 150));
-        // Arrowhead tip should be painted red
-        assert_eq!(out.get_pixel(149, 99)[0], 239);
+        // Skitch arrowhead body should be painted red
+        assert_eq!(out.get_pixel(135, 91)[0], 239);
 
         let png = encode_image(&out, ExportFormat::Png).unwrap();
         assert!(png.starts_with(b"\x89PNG"));

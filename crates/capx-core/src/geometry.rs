@@ -106,6 +106,40 @@ impl Rect {
     }
 }
 
+/// Computes the 7-vertex polygon for a Skitch-style tapered arrow from `start` to `end`.
+pub fn skitch_arrow_polygon(start: Point, end: Point, stroke_width: f32) -> Option<[Point; 7]> {
+    let dx = end.x - start.x;
+    let dy = end.y - start.y;
+    let len = (dx * dx + dy * dy).sqrt();
+    if len < 4.0 {
+        return None;
+    }
+
+    let ux = dx / len;
+    let uy = dy / len;
+    // Perpendicular unit vector
+    let nx = -uy;
+    let ny = ux;
+
+    let head_len = (stroke_width * 5.2).clamp(16.0, len * 0.45);
+    let neck_dist = len - head_len;
+    let neck = Point::new(start.x + ux * neck_dist, start.y + uy * neck_dist);
+
+    let tail_half = (stroke_width * 0.45).max(1.5);
+    let neck_half = (stroke_width * 1.45).max(4.5);
+    let head_half = (stroke_width * 3.4).max(11.0);
+
+    Some([
+        Point::new(start.x + nx * tail_half, start.y + ny * tail_half),
+        Point::new(neck.x + nx * neck_half, neck.y + ny * neck_half),
+        Point::new(neck.x + nx * head_half, neck.y + ny * head_half),
+        end,
+        Point::new(neck.x - nx * head_half, neck.y - ny * head_half),
+        Point::new(neck.x - nx * neck_half, neck.y - ny * neck_half),
+        Point::new(start.x - nx * tail_half, start.y - ny * tail_half),
+    ])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
