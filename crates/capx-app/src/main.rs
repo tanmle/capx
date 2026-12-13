@@ -1,3 +1,5 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 mod overlay;
 mod tray;
 
@@ -18,10 +20,10 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Capture screen and open interactive annotation overlay (default)
-    Capture,
-    /// Run background System Tray / Menu Bar daemon with global hotkeys
+    /// Run background System Tray / Menu Bar daemon with global hotkeys (default)
     Tray,
+    /// Capture screen and open interactive annotation overlay immediately
+    Capture,
     /// Manage hybrid local & remote projects
     Projects {
         #[command(subcommand)]
@@ -73,9 +75,9 @@ fn main() -> anyhow::Result<()> {
     let cfg_path = AppConfig::default_config_path();
     let mut cfg = AppConfig::load_or_default(&cfg_path);
 
-    match cli.command.unwrap_or(Commands::Capture) {
-        Commands::Capture => run_overlay(cfg)?,
+    match cli.command.unwrap_or(Commands::Tray) {
         Commands::Tray => tray::run_tray_daemon()?,
+        Commands::Capture => run_overlay(cfg)?,
         Commands::Projects { action } => match action {
             ProjectAction::List => {
                 for p in &cfg.registry.projects {
