@@ -37,8 +37,9 @@ pub struct CapxOverlayApp {
     selection: Option<Rect>,
     selecting_anchor: Option<Point>,
 
-    // Drawing state in logical coordinates
+    // Drawing state in logical coordinates (with live drag preview)
     drawing_start: Option<Point>,
+    drawing_current: Option<Point>,
     freehand_points: Vec<Point>,
     selected_annotation_idx: Option<usize>,
     drag_last_pos: Option<Point>,
@@ -66,6 +67,7 @@ impl CapxOverlayApp {
             selection: None,
             selecting_anchor: None,
             drawing_start: None,
+            drawing_current: None,
             freehand_points: Vec::new(),
             selected_annotation_idx: None,
             drag_last_pos: None,
@@ -122,7 +124,7 @@ impl CapxOverlayApp {
                         bytes: Cow::Owned(img.into_raw()),
                     };
                     if cb.set_image(data).is_ok() {
-                        self.status_message = Some("Copied image to clipboard!".to_string());
+                        self.status_message = Some("Copied image to clipboard".to_string());
                     }
                 }
             }
@@ -139,7 +141,7 @@ impl CapxOverlayApp {
                 Ok(rec) => {
                     let _ = self.config.save(&AppConfig::default_config_path());
                     self.status_message =
-                        Some(format!("Saved to {}", rec.local_path.display()));
+                        Some(format!("Saved: {}", rec.local_path.display()));
                 }
                 Err(e) => self.status_message = Some(format!("Save failed: {e}")),
             },
@@ -186,6 +188,46 @@ impl CapxOverlayApp {
             Err(e) => self.status_message = Some(format!("Render failed: {e}")),
         }
     }
+
+    fn build_preview_annotation(&self) -> Option<Annotation> {
+        let style = StrokeStyle {
+            color: self.active_color,
+            width: self.stroke_width,
+        };
+        if self.active_tool == Tool::Freehand && self.freehand_points.len() >= 2 {
+            return Some(Annotation::new(
+                AnnotationKind::Freehand {
+                    points: self.freehand_points.clone(),
+                },
+                style,
+            ));
+        }
+        let (Some(start), Some(end)) = (self.drawing_start, self.drawing_current) else {
+            return None;
+        };
+        let rect = Rect::from_points(start, end);
+        let kind = match self.active_tool {
+            Tool::Arrow => Some(AnnotationKind::Arrow { start, end }),
+            Tool::Rect => Some(AnnotationKind::Rect { rect, filled: false }),
+            Tool::Ellipse => Some(AnnotationKind::Ellipse { rect, filled: false }),
+            Tool::Highlight => Some(AnnotationKind::Highlight { rect }),
+            Tool::Blur => Some(AnnotationKind::Blur { rect, radius: 10 }),
+            Tool::Pixelate => Some(AnnotationKind::Pixelate {
+                rect,
+                block_size: 10,
+            }),
+            _ => None,
+        }?;
+        Some(Annotation::new(kind, style))
+    }
+}
+
+fn glass_frame() -> egui::Frame {
+    egui::Frame::NONE
+        .fill(egui::Color32::from_rgba_unmultiplied(15, 23, 42, 238))
+        .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(51, 65, 85)))
+        .corner_radius(12.0)
+        .inner_margin(egui::Margin::symmetric(12, 8))
 }
 
 impl eframe::App for CapxOverlayApp {
@@ -193,28 +235,35 @@ impl eframe::App for CapxOverlayApp {
         let scale = ctx.pixels_per_point();
 
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-            return;
+            if self.pending_text_pos.is_some() {
+                self.pending_text_pos = None;
+                self.pending_text_buf.clear();
+            } else {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                return;
+            }
         }
 
-        // Keyboard shortcuts
-        ctx.input(|i| {
-            if i.modifiers.ctrl && i.key_pressed(egui::Key::Z) {
-                self.doc.undo();
-            }
-            if i.modifiers.ctrl && i.key_pressed(egui::Key::Y) {
-                self.doc.redo();
-            }
-        });
+        // Keyboard shortcuts (when not typing text)
+        if self.pending_text_pos.is_none() && !self.show_project_popup {
+            ctx.input(|i| {
+                if i.modifiers.ctrl && i.key_pressed(egui::Key::Z) {
+                    self.doc.undo();
+                }
+                if i.modifiers.ctrl && i.key_pressed(egui::Key::Y) {
+                    self.doc.redo();
+                }
+            });
 
-        if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::C)) {
-            self.copy_to_clipboard(scale);
-        }
-        if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::S)) {
-            self.save_local(scale);
-        }
-        if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::U)) {
-            self.upload_to_myday(scale);
+            if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::C)) {
+                self.copy_to_clipboard(scale);
+            }
+            if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::S)) {
+                self.save_local(scale);
+            }
+            if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::U)) {
+                self.upload_to_myday(scale);
+            }
         }
 
         let tex_id = self.ensure_texture(ctx).id();
@@ -235,7 +284,7 @@ impl eframe::App for CapxOverlayApp {
 
                 // 2. Dim overlay outside selection
                 if let Some(sel) = self.selection {
-                    let dim = egui::Color32::from_black_alpha(135);
+                    let dim = egui::Color32::from_black_alpha(140);
                     let r = egui::Rect::from_min_size(
                         egui::pos2(sel.x, sel.y),
                         egui::vec2(sel.width, sel.height),
@@ -266,13 +315,38 @@ impl eframe::App for CapxOverlayApp {
                         egui::Stroke::new(1.5_f32, egui::Color32::from_rgb(59, 130, 246)),
                         egui::StrokeKind::Outside,
                     );
+
+                    // Selection dimensions pill
+                    let phys_w = (sel.width * scale).round() as u32;
+                    let phys_h = (sel.height * scale).round() as u32;
+                    if phys_w > 0 && phys_h > 0 {
+                        let badge_y = if r.min.y > 28.0 { r.min.y - 24.0 } else { r.min.y + 6.0 };
+                        let badge_pos = egui::pos2(r.min.x.max(6.0), badge_y);
+                        painter.rect_filled(
+                            egui::Rect::from_min_size(badge_pos, egui::vec2(92.0, 20.0)),
+                            6.0,
+                            egui::Color32::from_rgba_unmultiplied(15, 23, 42, 225),
+                        );
+                        painter.text(
+                            badge_pos + egui::vec2(8.0, 4.0),
+                            egui::Align2::LEFT_TOP,
+                            format!("{phys_w} × {phys_h}"),
+                            egui::FontId::monospace(11.0),
+                            egui::Color32::from_rgb(226, 232, 240),
+                        );
+                    }
                 } else {
-                    painter.rect_filled(screen_rect, 0.0, egui::Color32::from_black_alpha(100));
+                    painter.rect_filled(screen_rect, 0.0, egui::Color32::from_black_alpha(110));
                 }
 
                 // 3. Draw committed vector annotations
                 for (idx, ann) in self.doc.items().iter().enumerate() {
                     draw_egui_annotation(painter, ann, self.selected_annotation_idx == Some(idx));
+                }
+
+                // 3b. Draw live in-progress annotation following the mouse cursor!
+                if let Some(preview) = self.build_preview_annotation() {
+                    draw_egui_annotation(painter, &preview, false);
                 }
 
                 // 4. Pointer interaction (selection or annotation)
@@ -295,23 +369,30 @@ impl eframe::App for CapxOverlayApp {
                     }
                 }
 
-                // 5. Pixel & HEX color HUD near cursor
-                if let Some(hover) = ctx.pointer_hover_pos() {
+                // 5. Pixel & HEX color HUD near cursor (when selecting)
+                if (self.selection.is_none() || self.selecting_anchor.is_some())
+                    && let Some(hover) = ctx.pointer_hover_pos()
+                {
                     let px = (hover.x * scale) as u32;
                     let py = (hover.y * scale) as u32;
                     if let Some(col) = self.frame.sample_pixel(px, py) {
                         let hex = col.to_hex();
                         let label_pos = egui::pos2(
-                            (hover.x + 16.0).min(screen_rect.max.x - 130.0),
+                            (hover.x + 16.0).min(screen_rect.max.x - 148.0),
                             (hover.y + 16.0).min(screen_rect.max.y - 36.0),
                         );
                         painter.rect_filled(
-                            egui::Rect::from_min_size(label_pos, egui::vec2(120.0, 24.0)),
-                            4.0,
-                            egui::Color32::from_black_alpha(200),
+                            egui::Rect::from_min_size(label_pos, egui::vec2(138.0, 26.0)),
+                            6.0,
+                            egui::Color32::from_rgba_unmultiplied(15, 23, 42, 230),
+                        );
+                        painter.rect_filled(
+                            egui::Rect::from_min_size(label_pos + egui::vec2(6.0, 6.0), egui::vec2(14.0, 14.0)),
+                            3.0,
+                            egui::Color32::from_rgb(col.r, col.g, col.b),
                         );
                         painter.text(
-                            label_pos + egui::vec2(8.0, 5.0),
+                            label_pos + egui::vec2(26.0, 6.0),
                             egui::Align2::LEFT_TOP,
                             format!("{px},{py} {hex}"),
                             egui::FontId::monospace(11.0),
@@ -321,28 +402,99 @@ impl eframe::App for CapxOverlayApp {
                 }
             });
 
-        // 6. Floating Toolbar & Project Switcher
+        // Status toast at top-center
+        if let Some(msg) = &self.status_message {
+            egui::Window::new("CapX Toast")
+                .title_bar(false)
+                .resizable(false)
+                .frame(glass_frame())
+                .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 18.0))
+                .show(ctx, |ui| {
+                    ui.label(egui::RichText::new(msg).color(egui::Color32::from_rgb(134, 239, 172)));
+                });
+        }
+
+        // 6. Sleek Floating Toolbar & Project Switcher
         if self.selection.is_some() && self.selecting_anchor.is_none() {
             egui::Window::new("CapX Toolbar")
                 .title_bar(false)
                 .resizable(false)
+                .frame(glass_frame())
                 .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -24.0))
                 .show(ctx, |ui| {
+                    ui.style_mut().spacing.item_spacing = egui::vec2(6.0, 4.0);
                     ui.horizontal(|ui| {
                         for (tool, label) in [
                             (Tool::Select, "Select"),
                             (Tool::Arrow, "Arrow"),
                             (Tool::Rect, "Rect"),
-                            (Tool::Ellipse, "Ellipse"),
+                            (Tool::Ellipse, "Circle"),
                             (Tool::Freehand, "Pen"),
-                            (Tool::Highlight, "Hi"),
+                            (Tool::Highlight, "Mark"),
                             (Tool::Blur, "Blur"),
                             (Tool::Pixelate, "Pixel"),
                             (Tool::StepCounter, "123"),
                             (Tool::Text, "Text"),
                         ] {
-                            if ui.selectable_label(self.active_tool == tool, label).clicked() {
+                            let selected = self.active_tool == tool;
+                            let btn = egui::Button::new(
+                                egui::RichText::new(label).color(if selected {
+                                    egui::Color32::WHITE
+                                } else {
+                                    egui::Color32::from_rgb(203, 213, 225)
+                                }),
+                            )
+                            .fill(if selected {
+                                egui::Color32::from_rgb(37, 99, 235)
+                            } else {
+                                egui::Color32::from_rgb(30, 41, 59)
+                            })
+                            .corner_radius(6.0);
+                            if ui.add(btn).clicked() {
                                 self.active_tool = tool;
+                            }
+                        }
+
+                        ui.separator();
+
+                        // Color swatches
+                        for col in [
+                            Color::RED,
+                            Color::YELLOW,
+                            Color::GREEN,
+                            Color::BLUE,
+                            Color::WHITE,
+                            Color::BLACK,
+                        ] {
+                            let is_cur = self.active_color == col;
+                            let (rect, resp) = ui.allocate_exact_size(
+                                egui::vec2(16.0, 16.0),
+                                egui::Sense::click(),
+                            );
+                            ui.painter().circle_filled(
+                                rect.center(),
+                                if is_cur { 7.5 } else { 6.0 },
+                                egui::Color32::from_rgb(col.r, col.g, col.b),
+                            );
+                            if is_cur {
+                                ui.painter().circle_stroke(
+                                    rect.center(),
+                                    8.0,
+                                    egui::Stroke::new(1.5_f32, egui::Color32::WHITE),
+                                );
+                            }
+                            if resp.clicked() {
+                                self.active_color = col;
+                            }
+                        }
+
+                        ui.separator();
+
+                        // Stroke width presets
+                        for (w, lbl) in [(2.0_f32, "S"), (4.0_f32, "M"), (7.0_f32, "L")] {
+                            let active = (self.stroke_width - w).abs() < 0.5;
+                            if ui.selectable_label(active, lbl).clicked() {
+                                self.stroke_width = w;
                             }
                         }
 
@@ -356,7 +508,7 @@ impl eframe::App for CapxOverlayApp {
                         ui.checkbox(&mut self.beautify.enabled, "Beautify");
 
                         ui.separator();
-                        let proj_label = format!("Project: {}", self.config.registry.active().name);
+                        let proj_label = format!("📁 {}", self.config.registry.active().name);
                         if ui.button(proj_label).clicked() {
                             self.show_project_popup = !self.show_project_popup;
                         }
@@ -368,13 +520,15 @@ impl eframe::App for CapxOverlayApp {
                         if ui.button("Save").clicked() {
                             self.save_local(scale);
                         }
-                        if ui.button("Upload (myday.io.vn)").clicked() {
+                        let upload_btn = egui::Button::new(
+                            egui::RichText::new("Upload ↗").color(egui::Color32::WHITE),
+                        )
+                        .fill(egui::Color32::from_rgb(16, 185, 129))
+                        .corner_radius(6.0);
+                        if ui.add(upload_btn).clicked() {
                             self.upload_to_myday(scale);
                         }
                     });
-                    if let Some(msg) = &self.status_message {
-                        ui.label(msg);
-                    }
                 });
         }
 
@@ -382,6 +536,7 @@ impl eframe::App for CapxOverlayApp {
             egui::Window::new("Select or Create Project")
                 .collapsible(false)
                 .resizable(false)
+                .frame(glass_frame())
                 .show(ctx, |ui| {
                     let slugs: Vec<(String, String)> = self
                         .config
@@ -417,6 +572,7 @@ impl eframe::App for CapxOverlayApp {
             egui::Window::new("Add Text")
                 .title_bar(false)
                 .resizable(false)
+                .frame(glass_frame())
                 .fixed_pos(egui::pos2(pos.x, pos.y))
                 .show(ctx, |ui| {
                     ui.horizontal(|ui| {
@@ -504,14 +660,19 @@ impl CapxOverlayApp {
 
         if response.drag_started() {
             self.drawing_start = Some(p);
+            self.drawing_current = Some(p);
             if self.active_tool == Tool::Freehand {
                 self.freehand_points = vec![p];
             }
-        } else if response.dragged() && self.active_tool == Tool::Freehand {
-            self.freehand_points.push(p);
+        } else if response.dragged() {
+            self.drawing_current = Some(p);
+            if self.active_tool == Tool::Freehand {
+                self.freehand_points.push(p);
+            }
         } else if response.drag_stopped()
             && let Some(start) = self.drawing_start.take()
         {
+            self.drawing_current = None;
             let rect = Rect::from_points(start, p);
             let kind = match self.active_tool {
                 Tool::Arrow => Some(AnnotationKind::Arrow { start, end: p }),
@@ -581,8 +742,30 @@ fn draw_egui_annotation(painter: &egui::Painter, ann: &Annotation, is_selected: 
     let stroke = egui::Stroke::new(ann.style.width, c);
 
     match &ann.kind {
-        AnnotationKind::Line { start, end } | AnnotationKind::Arrow { start, end } => {
+        AnnotationKind::Line { start, end } => {
             painter.line_segment([egui::pos2(start.x, start.y), egui::pos2(end.x, end.y)], stroke);
+        }
+        AnnotationKind::Arrow { start, end } => {
+            let p0 = egui::pos2(start.x, start.y);
+            let p1 = egui::pos2(end.x, end.y);
+            painter.line_segment([p0, p1], stroke);
+
+            let angle = (end.y - start.y).atan2(end.x - start.x);
+            let head_len = (ann.style.width * 4.5).max(12.0);
+            let wing = 0.45_f32;
+            let w1 = egui::pos2(
+                end.x - head_len * (angle - wing).cos(),
+                end.y - head_len * (angle - wing).sin(),
+            );
+            let w2 = egui::pos2(
+                end.x - head_len * (angle + wing).cos(),
+                end.y - head_len * (angle + wing).sin(),
+            );
+            painter.add(egui::Shape::convex_polygon(
+                vec![p1, w1, w2],
+                c,
+                egui::Stroke::NONE,
+            ));
         }
         AnnotationKind::Rect { rect, .. } => {
             let r = egui::Rect::from_min_size(
@@ -611,7 +794,13 @@ fn draw_egui_annotation(painter: &egui::Painter, ann: &Annotation, is_selected: 
                 egui::pos2(rect.x, rect.y),
                 egui::vec2(rect.width, rect.height),
             );
-            painter.rect_filled(r, 2.0, egui::Color32::from_black_alpha(110));
+            painter.rect_filled(r, 4.0, egui::Color32::from_black_alpha(130));
+            painter.rect_stroke(
+                r,
+                4.0,
+                egui::Stroke::new(1.0_f32, egui::Color32::from_white_alpha(80)),
+                egui::StrokeKind::Middle,
+            );
         }
         AnnotationKind::Freehand { points } => {
             let pts: Vec<egui::Pos2> = points.iter().map(|p| egui::pos2(p.x, p.y)).collect();

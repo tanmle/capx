@@ -180,33 +180,6 @@ struct RemoteProjectDto {
     name: String,
 }
 
-#[derive(Debug, Serialize)]
-struct PresignRequest<'a> {
-    project_slug: &'a str,
-    file_name: &'a str,
-    mime_type: &'a str,
-}
-
-#[derive(Debug, Deserialize)]
-struct PresignResponse {
-    upload_url: String,
-    storage_path: String,
-}
-
-#[derive(Debug, Serialize)]
-struct CreateScreenshotRequest<'a> {
-    remote_project_id: Option<&'a str>,
-    project_slug: &'a str,
-    project_name: &'a str,
-    storage_path: &'a str,
-    file_name: &'a str,
-    mime_type: &'a str,
-    size_bytes: usize,
-    width: u32,
-    height: u32,
-    note: Option<&'a str>,
-}
-
 #[derive(Debug, Clone, Deserialize)]
 pub struct UploadedScreenshot {
     pub id: String,
@@ -252,7 +225,7 @@ impl MyDayClient {
             .collect())
     }
 
-    /// Uploads an encoded image to `myday.io.vn` via presigned URL and returns its short URL.
+    /// Uploads an encoded image to `myday.io.vn` via multipart POST and returns its short URL.
     pub fn upload_screenshot(
         &self,
         record: &CaptureRecord,
@@ -263,67 +236,42 @@ impl MyDayClient {
             .local_path
             .file_name()
             .and_then(|s| s.to_str())
-            .unwrap_or("capture.webp");
+            .unwrap_or("capture.webp")
+            .to_string();
 
-        let presign_url = format!("{}/api/capx/screenshots/presign", self.base_url);
-        let presign_resp = self
+        let part = reqwest::blocking::multipart::Part::bytes(bytes.to_vec())
+            .file_name(file_name)
+            .mime_str(mime_type)?;
+
+        let mut form = reqwest::blocking::multipart::Form::new()
+            .part("file", part)
+            .text("project_slug", record.project_slug.clone())
+            .text("project_name", record.project_name.clone())
+            .text("width", record.width.to_string())
+            .text("height", record.height.to_string());
+
+        if let Some(remote_id) = &record.remote_project_id {
+            form = form.text("remote_project_id", remote_id.clone());
+        }
+        if let Some(note) = &record.note {
+            form = form.text("note", note.clone());
+        }
+
+        let upload_url = format!("{}/api/capx/screenshots/upload", self.base_url);
+        let resp = self
             .http
-            .post(presign_url)
+            .post(upload_url)
             .bearer_auth(&self.token)
-            .json(&PresignRequest {
-                project_slug: &record.project_slug,
-                file_name,
-                mime_type,
-            })
+            .multipart(form)
             .send()?;
 
-        if !presign_resp.status().is_success() {
+        if !resp.status().is_success() {
             return Err(SyncError::Server {
-                status: presign_resp.status().as_u16(),
-                body: presign_resp.text().unwrap_or_default(),
+                status: resp.status().as_u16(),
+                body: resp.text().unwrap_or_default(),
             });
         }
-        let presigned: PresignResponse = presign_resp.json()?;
-
-        let put_resp = self
-            .http
-            .put(&presigned.upload_url)
-            .header("Content-Type", mime_type)
-            .body(bytes.to_vec())
-            .send()?;
-        if !put_resp.status().is_success() {
-            return Err(SyncError::Server {
-                status: put_resp.status().as_u16(),
-                body: put_resp.text().unwrap_or_default(),
-            });
-        }
-
-        let create_url = format!("{}/api/capx/screenshots", self.base_url);
-        let create_resp = self
-            .http
-            .post(create_url)
-            .bearer_auth(&self.token)
-            .json(&CreateScreenshotRequest {
-                remote_project_id: record.remote_project_id.as_deref(),
-                project_slug: &record.project_slug,
-                project_name: &record.project_name,
-                storage_path: &presigned.storage_path,
-                file_name,
-                mime_type,
-                size_bytes: bytes.len(),
-                width: record.width,
-                height: record.height,
-                note: record.note.as_deref(),
-            })
-            .send()?;
-
-        if !create_resp.status().is_success() {
-            return Err(SyncError::Server {
-                status: create_resp.status().as_u16(),
-                body: create_resp.text().unwrap_or_default(),
-            });
-        }
-        Ok(create_resp.json()?)
+        Ok(resp.json()?)
     }
 
     /// Invalidates the old `short_code` on `myday.io.vn` and generates a fresh short URL.
