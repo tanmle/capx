@@ -50,6 +50,9 @@ pub struct CapxOverlayApp {
     show_project_popup: bool,
     project_popup_pos: Option<egui::Pos2>,
     new_project_name: String,
+    // Compact style popover (color + S/M/L)
+    show_style_popup: bool,
+    style_popup_pos: Option<egui::Pos2>,
     // Text tool inline input
     pending_text_pos: Option<Point>,
     pending_text_buf: String,
@@ -79,6 +82,8 @@ impl CapxOverlayApp {
             show_project_popup: false,
             project_popup_pos: None,
             new_project_name: String::new(),
+            show_style_popup: false,
+            style_popup_pos: None,
             pending_text_pos: None,
             pending_text_buf: String::new(),
             status_message: None,
@@ -255,24 +260,177 @@ impl CapxOverlayApp {
     }
 }
 
-fn dark_icon_btn(ui: &mut egui::Ui, icon: &str, active: bool) -> egui::Response {
-    let btn = egui::Button::new(
-        egui::RichText::new(icon)
-            .size(14.0)
-            .color(if active {
-                egui::Color32::WHITE
-            } else {
-                egui::Color32::from_rgb(226, 232, 240)
-            }),
-    )
-    .min_size(egui::vec2(30.0, 26.0))
-    .fill(if active {
+#[derive(Clone, Copy)]
+enum VecIcon {
+    Select,
+    Arrow,
+    Rect,
+    Circle,
+    Pen,
+    Highlight,
+    Blur,
+    Mosaic,
+    Step,
+    Text,
+    Undo,
+    Trash,
+    Beautify,
+    Copy,
+    Save,
+    Close,
+}
+
+fn vec_icon_btn(ui: &mut egui::Ui, icon: VecIcon, active: bool) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(28.0, 26.0), egui::Sense::click());
+    let bg = if active {
         egui::Color32::from_rgb(37, 99, 235)
+    } else if resp.hovered() {
+        egui::Color32::from_rgb(51, 65, 85)
     } else {
         egui::Color32::from_rgb(30, 41, 59)
-    })
-    .corner_radius(6.0);
-    ui.add(btn)
+    };
+    ui.painter().rect_filled(rect, 6.0, bg);
+
+    let fg = if active {
+        egui::Color32::WHITE
+    } else {
+        egui::Color32::from_rgb(226, 232, 240)
+    };
+    draw_vector_icon(ui.painter(), rect.center(), icon, fg);
+    resp
+}
+
+fn draw_vector_icon(painter: &egui::Painter, c: egui::Pos2, icon: VecIcon, fg: egui::Color32) {
+    let s = egui::Stroke::new(1.5_f32, fg);
+    match icon {
+        VecIcon::Select => {
+            let pts = vec![
+                c + egui::vec2(-4.0, -6.0),
+                c + egui::vec2(-4.0, 5.0),
+                c + egui::vec2(-1.0, 2.5),
+                c + egui::vec2(3.5, 5.5),
+                c + egui::vec2(4.5, 1.5),
+            ];
+            painter.add(egui::Shape::closed_line(pts, s));
+        }
+        VecIcon::Arrow => {
+            let p0 = c + egui::vec2(-5.5, 5.5);
+            let p1 = c + egui::vec2(5.5, -5.5);
+            painter.line_segment([p0, p1], s);
+            painter.line_segment([p1, c + egui::vec2(0.0, -5.5)], s);
+            painter.line_segment([p1, c + egui::vec2(5.5, 0.0)], s);
+        }
+        VecIcon::Rect => {
+            painter.rect_stroke(
+                egui::Rect::from_center_size(c, egui::vec2(12.0, 10.0)),
+                1.5,
+                s,
+                egui::StrokeKind::Middle,
+            );
+        }
+        VecIcon::Circle => {
+            painter.circle_stroke(c, 5.5, s);
+        }
+        VecIcon::Pen => {
+            painter.add(egui::Shape::line(
+                vec![
+                    c + egui::vec2(-6.0, 4.0),
+                    c + egui::vec2(-2.0, -4.0),
+                    c + egui::vec2(2.0, 3.0),
+                    c + egui::vec2(6.0, -3.0),
+                ],
+                s,
+            ));
+        }
+        VecIcon::Highlight => {
+            painter.rect_filled(
+                egui::Rect::from_center_size(c, egui::vec2(12.0, 6.0)),
+                1.5,
+                egui::Color32::from_rgba_unmultiplied(fg.r(), fg.g(), fg.b(), 140),
+            );
+            painter.line_segment(
+                [c + egui::vec2(-6.0, 5.0), c + egui::vec2(6.0, 5.0)],
+                s,
+            );
+        }
+        VecIcon::Blur => {
+            painter.circle_stroke(c + egui::vec2(0.0, 1.5), 4.5, s);
+            painter.line_segment([c + egui::vec2(0.0, -6.0), c + egui::vec2(-3.5, -0.5)], s);
+            painter.line_segment([c + egui::vec2(0.0, -6.0), c + egui::vec2(3.5, -0.5)], s);
+        }
+        VecIcon::Mosaic => {
+            for dy in [-4.0_f32, 0.0, 4.0] {
+                for dx in [-4.0_f32, 0.0, 4.0] {
+                    if ((dx + dy) as i32) % 8 == 0 {
+                        painter.rect_filled(
+                            egui::Rect::from_center_size(c + egui::vec2(dx, dy), egui::vec2(3.2, 3.2)),
+                            0.5,
+                            fg,
+                        );
+                    }
+                }
+            }
+        }
+        VecIcon::Step => {
+            painter.circle_stroke(c, 6.5, s);
+            painter.text(c, egui::Align2::CENTER_CENTER, "1", egui::FontId::proportional(10.0), fg);
+        }
+        VecIcon::Text => {
+            painter.text(c, egui::Align2::CENTER_CENTER, "T", egui::FontId::proportional(14.0), fg);
+        }
+        VecIcon::Undo => {
+            painter.line_segment([c + egui::vec2(-5.0, -1.0), c + egui::vec2(4.0, -1.0)], s);
+            painter.line_segment([c + egui::vec2(4.0, -1.0), c + egui::vec2(4.0, 4.0)], s);
+            painter.line_segment([c + egui::vec2(-5.0, -1.0), c + egui::vec2(-1.5, -4.5)], s);
+            painter.line_segment([c + egui::vec2(-5.0, -1.0), c + egui::vec2(-1.5, 2.5)], s);
+        }
+        VecIcon::Trash => {
+            painter.line_segment([c + egui::vec2(-5.0, -4.0), c + egui::vec2(5.0, -4.0)], s);
+            painter.rect_stroke(
+                egui::Rect::from_center_size(c + egui::vec2(0.0, 1.5), egui::vec2(8.0, 8.0)),
+                1.0,
+                s,
+                egui::StrokeKind::Middle,
+            );
+        }
+        VecIcon::Beautify => {
+            painter.line_segment([c + egui::vec2(0.0, -6.0), c + egui::vec2(0.0, 6.0)], s);
+            painter.line_segment([c + egui::vec2(-6.0, 0.0), c + egui::vec2(6.0, 0.0)], s);
+            painter.line_segment([c + egui::vec2(-3.5, -3.5), c + egui::vec2(3.5, 3.5)], s);
+            painter.line_segment([c + egui::vec2(-3.5, 3.5), c + egui::vec2(3.5, -3.5)], s);
+        }
+        VecIcon::Copy => {
+            painter.rect_stroke(
+                egui::Rect::from_center_size(c + egui::vec2(-1.5, -1.5), egui::vec2(8.0, 9.0)),
+                1.0,
+                s,
+                egui::StrokeKind::Middle,
+            );
+            painter.rect_stroke(
+                egui::Rect::from_center_size(c + egui::vec2(2.0, 2.0), egui::vec2(8.0, 9.0)),
+                1.0,
+                s,
+                egui::StrokeKind::Middle,
+            );
+        }
+        VecIcon::Save => {
+            painter.rect_stroke(
+                egui::Rect::from_center_size(c, egui::vec2(11.0, 11.0)),
+                1.5,
+                s,
+                egui::StrokeKind::Middle,
+            );
+            painter.rect_filled(
+                egui::Rect::from_center_size(c + egui::vec2(0.0, -3.0), egui::vec2(6.0, 3.0)),
+                0.5,
+                fg,
+            );
+        }
+        VecIcon::Close => {
+            painter.line_segment([c + egui::vec2(-4.5, -4.5), c + egui::vec2(4.5, 4.5)], s);
+            painter.line_segment([c + egui::vec2(4.5, -4.5), c + egui::vec2(-4.5, 4.5)], s);
+        }
+    }
 }
 
 fn dark_pill_btn(ui: &mut egui::Ui, label: &str, active: bool) -> egui::Response {
@@ -552,173 +710,157 @@ impl eframe::App for CapxOverlayApp {
                 });
         }
 
-        // 6. Lightshot-style L-shaped Toolbars:
-        //    - Vertical Right Bar: Drawing tools, Stroke S/M/L, Color swatches
-        //    - Horizontal Bottom Bar: Undo/Redo, Beautify, Project, Copy, Save, Upload
+        // 6. Compact Lightshot-style L-shaped Vector Toolbars (zero tofu boxes!)
         if let Some(sel) = self.selection
             && self.selecting_anchor.is_none()
         {
             let screen_size = ctx.screen_rect().size();
+            let compact_frame = egui::Frame::NONE
+                .fill(egui::Color32::from_rgba_unmultiplied(15, 23, 42, 240))
+                .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(51, 65, 85)))
+                .corner_radius(8.0)
+                .inner_margin(egui::Margin::same(4));
 
-            // 6a. Vertical Right Toolbar (tools + sizes + colors)
-            let v_est_w = 50.0_f32;
-            let v_est_h = 420.0_f32;
-            let v_x = if sel.right() + v_est_w + 14.0 <= screen_size.x {
-                sel.right() + 10.0
-            } else if sel.x - v_est_w - 14.0 >= 12.0 {
-                sel.x - v_est_w - 10.0
+            // 6a. Slim Vertical Right Bar (bottom-aligned to sel.bottom(), ~38px wide!)
+            let v_w = 38.0_f32;
+            let v_h = 376.0_f32;
+            let v_x = if sel.right() + v_w + 10.0 <= screen_size.x {
+                sel.right() + 6.0
+            } else if sel.x - v_w - 10.0 >= 6.0 {
+                sel.x - v_w - 6.0
             } else {
-                (sel.right() - v_est_w - 10.0).clamp(12.0, screen_size.x - v_est_w - 12.0)
+                (sel.right() - v_w - 6.0).clamp(6.0, screen_size.x - v_w - 6.0)
             };
-            let v_y = sel.y.clamp(12.0, (screen_size.y - v_est_h - 68.0).max(12.0));
+            let v_y = (sel.bottom() - v_h).clamp(6.0, (screen_size.y - v_h - 48.0).max(6.0));
 
             egui::Window::new("CapX Tools")
                 .title_bar(false)
                 .resizable(false)
-                .frame(glass_frame())
+                .frame(compact_frame)
                 .fixed_pos(egui::pos2(v_x, v_y))
                 .show(ctx, |ui| {
-                    ui.style_mut().spacing.item_spacing = egui::vec2(4.0, 4.0);
-                    ui.vertical_centered(|ui| {
+                    ui.set_width(28.0);
+                    ui.style_mut().spacing.item_spacing = egui::vec2(2.0, 3.0);
+                    ui.vertical(|ui| {
                         for (tool, icon, tip) in [
-                            (Tool::Select, "↖", "Select / Move / Right-click Delete"),
-                            (Tool::Arrow, "↗", "Arrow"),
-                            (Tool::Rect, "□", "Rect"),
-                            (Tool::Ellipse, "○", "Circle"),
-                            (Tool::Freehand, "✎", "Pen"),
-                            (Tool::Highlight, "🖍", "Highlight"),
-                            (Tool::Blur, "💧", "Blur"),
-                            (Tool::Pixelate, "▦", "Mosaic"),
-                            (Tool::StepCounter, "①", "Step"),
-                            (Tool::Text, "T", "Text"),
+                            (Tool::Select, VecIcon::Select, "Select / Move / Right-click Delete"),
+                            (Tool::Arrow, VecIcon::Arrow, "Arrow"),
+                            (Tool::Rect, VecIcon::Rect, "Rect"),
+                            (Tool::Ellipse, VecIcon::Circle, "Circle"),
+                            (Tool::Freehand, VecIcon::Pen, "Pen"),
+                            (Tool::Highlight, VecIcon::Highlight, "Highlight"),
+                            (Tool::Blur, VecIcon::Blur, "Blur"),
+                            (Tool::Pixelate, VecIcon::Mosaic, "Mosaic"),
+                            (Tool::StepCounter, VecIcon::Step, "Step (1, 2, 3)"),
+                            (Tool::Text, VecIcon::Text, "Text"),
                         ] {
-                            let resp = dark_icon_btn(ui, icon, self.active_tool == tool)
-                                .on_hover_text(tip);
-                            if resp.clicked() {
+                            if vec_icon_btn(ui, icon, self.active_tool == tool)
+                                .on_hover_text(tip)
+                                .clicked()
+                            {
                                 self.active_tool = tool;
                             }
                         }
 
-                        ui.separator();
-
-                        // Stroke width presets (S = 2, M = 4, L = 7)
-                        for (w, lbl) in [(2.0_f32, "S"), (4.0_f32, "M"), (7.0_f32, "L")] {
-                            let active = (self.stroke_width - w).abs() < 0.5;
-                            if dark_icon_btn(ui, lbl, active)
-                                .on_hover_text(format!("Stroke {lbl}"))
-                                .clicked()
-                            {
-                                self.stroke_width = w;
+                        // Active color + stroke width swatch button (opens compact popover)
+                        let (c_rect, c_resp) = ui.allocate_exact_size(
+                            egui::vec2(28.0, 26.0),
+                            egui::Sense::click(),
+                        );
+                        let swatch = c_rect.shrink(4.0);
+                        ui.painter().rect_filled(
+                            swatch,
+                            4.0,
+                            egui::Color32::from_rgb(
+                                self.active_color.r,
+                                self.active_color.g,
+                                self.active_color.b,
+                            ),
+                        );
+                        ui.painter().rect_stroke(
+                            swatch,
+                            4.0,
+                            egui::Stroke::new(1.2_f32, egui::Color32::WHITE),
+                            egui::StrokeKind::Outside,
+                        );
+                        if c_resp.on_hover_text("Color & Stroke Size (S/M/L)").clicked() {
+                            self.show_style_popup = !self.show_style_popup;
+                            if self.show_style_popup {
+                                let px = if v_x - 160.0 >= 8.0 {
+                                    v_x - 156.0
+                                } else {
+                                    v_x + v_w + 6.0
+                                };
+                                self.style_popup_pos = Some(egui::pos2(px, c_rect.top() - 40.0));
                             }
                         }
 
-                        ui.separator();
-
-                        // Color swatches (2 columns x 3 rows)
-                        for row in [
-                            [Color::RED, Color::YELLOW],
-                            [Color::GREEN, Color::BLUE],
-                            [Color::WHITE, Color::BLACK],
-                        ] {
-                            ui.horizontal(|ui| {
-                                for col in row {
-                                    let is_cur = self.active_color == col;
-                                    let (rect, resp) = ui.allocate_exact_size(
-                                        egui::vec2(15.0, 15.0),
-                                        egui::Sense::click(),
-                                    );
-                                    ui.painter().circle_filled(
-                                        rect.center(),
-                                        if is_cur { 6.5 } else { 5.0 },
-                                        egui::Color32::from_rgb(col.r, col.g, col.b),
-                                    );
-                                    ui.painter().circle_stroke(
-                                        rect.center(),
-                                        if is_cur { 7.5 } else { 5.5 },
-                                        egui::Stroke::new(
-                                            if is_cur { 1.8_f32 } else { 1.0_f32 },
-                                            if is_cur {
-                                                egui::Color32::WHITE
-                                            } else {
-                                                egui::Color32::from_rgb(100, 116, 139)
-                                            },
-                                        ),
-                                    );
-                                    if resp.clicked() {
-                                        self.active_color = col;
-                                    }
-                                }
-                            });
+                        if vec_icon_btn(ui, VecIcon::Undo, false)
+                            .on_hover_text("Undo (Ctrl+Z)")
+                            .clicked()
+                        {
+                            self.doc.undo();
                         }
                     });
                 });
 
-            // 6b. Horizontal Bottom Action Bar
-            let h_est_w = 480.0_f32.min(screen_size.x - 24.0);
-            let h_est_h = 44.0_f32;
-            let h_x = (sel.right() - h_est_w)
-                .max(sel.x)
-                .clamp(12.0, (screen_size.x - h_est_w - 12.0).max(12.0));
-            let h_y = if sel.bottom() + h_est_h + 14.0 <= screen_size.y {
-                sel.bottom() + 10.0
-            } else if sel.y - h_est_h - 14.0 >= 12.0 {
-                sel.y - h_est_h - 10.0
+            // 6b. Compact Horizontal Bottom Action Bar (right-aligned to sel.right())
+            let h_w = 340.0_f32.min(screen_size.x - 16.0);
+            let h_h = 36.0_f32;
+            let h_x = (sel.right() - h_w).clamp(6.0, (screen_size.x - h_w - 6.0).max(6.0));
+            let h_y = if sel.bottom() + h_h + 10.0 <= screen_size.y {
+                sel.bottom() + 6.0
+            } else if sel.y - h_h - 10.0 >= 6.0 {
+                sel.y - h_h - 6.0
             } else {
-                (sel.bottom() - h_est_h - 12.0).clamp(12.0, screen_size.y - h_est_h - 12.0)
+                (sel.bottom() - h_h - 8.0).clamp(6.0, screen_size.y - h_h - 8.0)
             };
 
             egui::Window::new("CapX Actions")
                 .title_bar(false)
                 .resizable(false)
-                .frame(glass_frame())
+                .frame(compact_frame)
                 .fixed_pos(egui::pos2(h_x, h_y))
                 .show(ctx, |ui| {
-                    ui.style_mut().spacing.item_spacing = egui::vec2(5.0, 4.0);
+                    ui.style_mut().spacing.item_spacing = egui::vec2(4.0, 2.0);
                     ui.horizontal(|ui| {
-                        if dark_pill_btn(ui, "↶", false).on_hover_text("Undo (Ctrl+Z)").clicked()
-                        {
-                            self.doc.undo();
-                        }
-                        if dark_pill_btn(ui, "↷", false).on_hover_text("Redo (Ctrl+Y)").clicked()
-                        {
-                            self.doc.redo();
-                        }
                         if self.selected_annotation_idx.is_some()
-                            && dark_pill_btn(ui, "🗑", false)
+                            && vec_icon_btn(ui, VecIcon::Trash, false)
                                 .on_hover_text("Delete selected")
                                 .clicked()
                         {
                             self.delete_selected_annotation();
                         }
-                        if dark_pill_btn(ui, "✨", self.beautify.enabled)
+                        if vec_icon_btn(ui, VecIcon::Beautify, self.beautify.enabled)
                             .on_hover_text("Beautify (rounded + shadow + aurora)")
                             .clicked()
                         {
                             self.beautify.enabled = !self.beautify.enabled;
                         }
 
-                        ui.separator();
-                        let proj_label = format!("📁 {}", self.config.registry.active().name);
+                        let proj_label = self.config.registry.active().name.clone();
                         let proj_resp = dark_pill_btn(ui, &proj_label, self.show_project_popup)
                             .on_hover_text("Switch or create project");
                         if proj_resp.clicked() {
                             self.show_project_popup = !self.show_project_popup;
                             if self.show_project_popup {
                                 let btn_rect = proj_resp.rect;
-                                let pop_w = 270.0_f32;
+                                let pop_w = 260.0_f32;
                                 let pop_h = 210.0_f32;
-                                let px = btn_rect.left().clamp(12.0, (screen_size.x - pop_w - 12.0).max(12.0));
-                                let py = if btn_rect.top() - pop_h - 12.0 >= 12.0 {
-                                    btn_rect.top() - pop_h - 10.0
+                                let px = btn_rect
+                                    .left()
+                                    .clamp(8.0, (screen_size.x - pop_w - 8.0).max(8.0));
+                                let py = if btn_rect.top() - pop_h - 10.0 >= 8.0 {
+                                    btn_rect.top() - pop_h - 8.0
                                 } else {
-                                    (btn_rect.bottom() + 10.0).clamp(12.0, (screen_size.y - pop_h - 12.0).max(12.0))
+                                    (btn_rect.bottom() + 8.0)
+                                        .clamp(8.0, (screen_size.y - pop_h - 8.0).max(8.0))
                                 };
                                 self.project_popup_pos = Some(egui::pos2(px, py));
                             }
                         }
 
-                        ui.separator();
-                        if dark_pill_btn(ui, "📋 Copy", false)
+                        if vec_icon_btn(ui, VecIcon::Copy, false)
                             .on_hover_text("Copy to clipboard (Ctrl+C)")
                             .clicked()
                             && self.copy_to_clipboard(scale)
@@ -726,15 +868,19 @@ impl eframe::App for CapxOverlayApp {
                             self.status_message = Some("✓ Copied image to clipboard!".to_string());
                             self.close_at = Some(Instant::now() + Duration::from_millis(500));
                         }
-                        if dark_pill_btn(ui, "💾 Save", false)
+                        if vec_icon_btn(ui, VecIcon::Save, false)
                             .on_hover_text("Save locally (Ctrl+S)")
                             .clicked()
                         {
                             self.save_local(scale);
                         }
                         let upload_btn = egui::Button::new(
-                            egui::RichText::new("☁ Upload").color(egui::Color32::WHITE),
+                            egui::RichText::new("Upload")
+                                .size(12.5)
+                                .strong()
+                                .color(egui::Color32::WHITE),
                         )
+                        .min_size(egui::vec2(58.0, 26.0))
                         .fill(egui::Color32::from_rgb(16, 185, 129))
                         .corner_radius(6.0);
                         if ui
@@ -743,6 +889,70 @@ impl eframe::App for CapxOverlayApp {
                             .clicked()
                         {
                             self.upload_to_myday(scale);
+                        }
+                        if vec_icon_btn(ui, VecIcon::Close, false)
+                            .on_hover_text("Close (Esc)")
+                            .clicked()
+                        {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        }
+                    });
+                });
+        }
+
+        if self.show_style_popup {
+            let sp_pos = self.style_popup_pos.unwrap_or(egui::pos2(100.0, 100.0));
+            egui::Window::new("CapX Style")
+                .title_bar(false)
+                .resizable(false)
+                .frame(glass_frame())
+                .fixed_pos(sp_pos)
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        for col in [
+                            Color::RED,
+                            Color::YELLOW,
+                            Color::GREEN,
+                            Color::BLUE,
+                            Color::WHITE,
+                            Color::BLACK,
+                        ] {
+                            let is_cur = self.active_color == col;
+                            let (rect, resp) = ui.allocate_exact_size(
+                                egui::vec2(18.0, 18.0),
+                                egui::Sense::click(),
+                            );
+                            ui.painter().circle_filled(
+                                rect.center(),
+                                if is_cur { 7.5 } else { 6.0 },
+                                egui::Color32::from_rgb(col.r, col.g, col.b),
+                            );
+                            ui.painter().circle_stroke(
+                                rect.center(),
+                                if is_cur { 8.5 } else { 6.5 },
+                                egui::Stroke::new(
+                                    if is_cur { 1.8_f32 } else { 1.0_f32 },
+                                    if is_cur {
+                                        egui::Color32::WHITE
+                                    } else {
+                                        egui::Color32::from_rgb(100, 116, 139)
+                                    },
+                                ),
+                            );
+                            if resp.clicked() {
+                                self.active_color = col;
+                                self.show_style_popup = false;
+                            }
+                        }
+                    });
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        for (w, lbl) in [(2.0_f32, "S"), (4.0_f32, "M"), (7.0_f32, "L")] {
+                            let active = (self.stroke_width - w).abs() < 0.5;
+                            if dark_pill_btn(ui, lbl, active).clicked() {
+                                self.stroke_width = w;
+                                self.show_style_popup = false;
+                            }
                         }
                     });
                 });
