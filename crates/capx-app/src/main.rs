@@ -4,7 +4,7 @@ mod overlay;
 mod tray;
 
 use arboard::Clipboard;
-use capx_capture::capture_primary_monitor;
+use capx_capture::{CapturedFrame, MonitorInfo, capture_primary_monitor};
 use capx_sync::{AppConfig, MyDayClient, load_recent_captures, updater};
 use clap::{Parser, Subcommand};
 use eframe::egui;
@@ -49,6 +49,12 @@ enum Commands {
         #[arg(long)]
         check: bool,
     },
+    /// Open a remote screenshot URL or capx://open?... URI for editing
+    OpenUrl {
+        uri: String,
+    },
+    /// Register capx:// custom URL protocol on this OS
+    RegisterProtocol,
 }
 
 #[derive(Subcommand)]
@@ -192,6 +198,13 @@ fn main() -> anyhow::Result<()> {
                 }
             }
         }
+        Commands::OpenUrl { uri } => {
+            open_remote_image(&uri, cfg)?;
+        }
+        Commands::RegisterProtocol => {
+            register_url_protocol()?;
+            println!("Registered capx:// URL protocol.");
+        }
     }
 
     Ok(())
@@ -232,4 +245,115 @@ fn run_overlay(cfg: AppConfig) -> anyhow::Result<()> {
         }),
     )
     .map_err(|e| anyhow::anyhow!("overlay error: {e}"))
+}
+
+fn open_remote_image(uri: &str, cfg: AppConfig) -> anyhow::Result<()> {
+    let raw_url = extract_raw_url(uri)?;
+    let bytes = reqwest::blocking::get(&raw_url)?.error_for_status()?.bytes()?;
+    let rgba = image::load_from_memory(&bytes)?.to_rgba8();
+    let (w, h) = rgba.dimensions();
+
+    let frame = CapturedFrame {
+        monitor: MonitorInfo {
+            id: 0,
+            name: "Remote".to_string(),
+            x: 0,
+            y: 0,
+            width: w,
+            height: h,
+            scale_factor: 1.0,
+            is_primary: true,
+        },
+        image: rgba,
+    };
+
+    let win_w = (w as f32).clamp(640.0, 1400.0);
+    let win_h = (h as f32 + 80.0).clamp(420.0, 900.0);
+    let options = eframe::NativeOptions {
+        renderer: eframe::Renderer::Wgpu,
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([win_w, win_h])
+            .with_decorations(true),
+        ..Default::default()
+    };
+
+    eframe::run_native(
+        "CapX Editor",
+        options,
+        Box::new(|cc| {
+            let scale = cc.egui_ctx.pixels_per_point();
+            let mut app = CapxOverlayApp::with_preselected_image(frame, cfg, scale);
+            app.ensure_texture(&cc.egui_ctx);
+            Ok(Box::new(app))
+        }),
+    )
+    .map_err(|e| anyhow::anyhow!("editor error: {e}"))
+}
+
+fn extract_raw_url(uri: &str) -> anyhow::Result<String> {
+    if uri.starts_with("http://") || uri.starts_with("https://") {
+        return Ok(uri.to_string());
+    }
+    let query = uri.split_once('?').map(|(_, q)| q).unwrap_or("");
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=')
+            && k == "raw"
+        {
+            return Ok(percent_decode(v));
+        }
+    }
+    anyhow::bail!("Missing raw image URL in capx:// URI: {uri}")
+}
+
+fn percent_decode(input: &str) -> String {
+    let mut out = Vec::with_capacity(input.len());
+    let bytes = input.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex_str) = std::str::from_utf8(&bytes[i + 1..i + 3])
+                && let Ok(val) = u8::from_str_radix(hex_str, 16)
+            {
+                out.push(val);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+pub fn register_url_protocol() -> anyhow::Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        use std::process::Command;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let exe = std::env::current_exe()?;
+        let exe_str = exe.display().to_string();
+        let cmd_val = format!("\"{exe_str}\" open-url \"%1\"");
+
+        let _ = Command::new("reg")
+            .args(["add", r"HKCU\Software\Classes\capx", "/ve", "/d", "URL:CapX Protocol", "/f"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .status();
+        let _ = Command::new("reg")
+            .args(["add", r"HKCU\Software\Classes\capx", "/v", "URL Protocol", "/d", "", "/f"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .status();
+        let _ = Command::new("reg")
+            .args([
+                "add",
+                r"HKCU\Software\Classes\capx\shell\open\command",
+                "/ve",
+                "/d",
+                &cmd_val,
+                "/f",
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .status();
+    }
+    Ok(())
 }

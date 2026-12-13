@@ -85,6 +85,14 @@ impl CapxOverlayApp {
         }
     }
 
+    pub fn with_preselected_image(frame: CapturedFrame, config: AppConfig, scale: f32) -> Self {
+        let w = frame.image.width() as f32 / scale;
+        let h = frame.image.height() as f32 / scale;
+        let mut app = Self::new(frame, config);
+        app.selection = Some(Rect::new(0.0, 0.0, w, h));
+        app
+    }
+
     pub fn ensure_texture(&mut self, ctx: &egui::Context) -> &egui::TextureHandle {
         self.texture.get_or_insert_with(|| {
             let size = [self.frame.image.width() as usize, self.frame.image.height() as usize];
@@ -201,7 +209,8 @@ impl CapxOverlayApp {
                             let _ = cb.set_text(uploaded.share_url.clone());
                         }
                         self.status_message =
-                            Some(format!("Uploaded & copied: {}", uploaded.share_url));
+                            Some(format!("✓ Uploaded & copied: {}", uploaded.share_url));
+                        self.close_at = Some(Instant::now() + Duration::from_millis(650));
                     }
                     Err(e) => self.status_message = Some(format!("Upload failed: {e}")),
                 },

@@ -68,6 +68,7 @@ impl ApplicationHandler<UserEvent> for TrayApp {
 }
 
 pub fn run_tray_daemon() -> anyhow::Result<()> {
+    let _ = crate::register_url_protocol();
     let cfg = AppConfig::load_or_default(&AppConfig::default_config_path());
     let event_loop = EventLoop::<UserEvent>::with_user_event().build()?;
     event_loop.set_control_flow(ControlFlow::Wait);
