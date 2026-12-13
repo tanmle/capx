@@ -1,14 +1,77 @@
+use std::path::PathBuf;
 use std::process::Command;
-use std::time::Duration;
 
 use capx_sync::AppConfig;
 use global_hotkey::hotkey::{Code, HotKey, Modifiers};
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
-use tray_icon::menu::{Menu, MenuEvent, MenuItem};
-use tray_icon::{Icon, TrayIconBuilder};
+use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem};
+use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
+use winit::application::ApplicationHandler;
+use winit::event::WindowEvent;
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+use winit::window::WindowId;
+
+#[derive(Debug)]
+enum UserEvent {
+    Tray(TrayIconEvent),
+    Menu(MenuEvent),
+    HotKey(GlobalHotKeyEvent),
+}
+
+struct TrayApp {
+    _tray: TrayIcon,
+    _hotkey_mgr: GlobalHotKeyManager,
+    hotkey_id: u32,
+    prt_hotkey_id: u32,
+    capture_id: MenuId,
+    open_folder_id: MenuId,
+    update_id: MenuId,
+    quit_id: MenuId,
+    save_root: PathBuf,
+}
+
+impl ApplicationHandler<UserEvent> for TrayApp {
+    fn resumed(&mut self, _event_loop: &ActiveEventLoop) {}
+
+    fn window_event(&mut self, _event_loop: &ActiveEventLoop, _id: WindowId, _event: WindowEvent) {}
+
+    fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
+        match event {
+            UserEvent::Tray(TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            }) => {
+                spawn_capture_process();
+            }
+            UserEvent::Tray(_) => {}
+            UserEvent::Menu(m) => {
+                if m.id == self.capture_id {
+                    spawn_capture_process();
+                } else if m.id == self.open_folder_id {
+                    open_folder(&self.save_root);
+                } else if m.id == self.update_id {
+                    spawn_subcommand("update");
+                } else if m.id == self.quit_id {
+                    event_loop.exit();
+                }
+            }
+            UserEvent::HotKey(h) => {
+                if h.state == HotKeyState::Pressed
+                    && (h.id == self.hotkey_id || h.id == self.prt_hotkey_id)
+                {
+                    spawn_capture_process();
+                }
+            }
+        }
+    }
+}
 
 pub fn run_tray_daemon() -> anyhow::Result<()> {
     let cfg = AppConfig::load_or_default(&AppConfig::default_config_path());
+    let event_loop = EventLoop::<UserEvent>::with_user_event().build()?;
+    event_loop.set_control_flow(ControlFlow::Wait);
+
     let menu = Menu::new();
     let capture_item = MenuItem::new("Capture Now (Alt+Shift+A / PrtSc)", true, None);
     let project_item = MenuItem::new(
@@ -26,47 +89,45 @@ pub fn run_tray_daemon() -> anyhow::Result<()> {
     menu.append(&quit_item)?;
 
     let icon = build_tray_icon()?;
-    let _tray = TrayIconBuilder::new()
+    let tray = TrayIconBuilder::new()
         .with_menu(Box::new(menu))
-        .with_tooltip("CapX — Alt+Shift+A to capture")
+        .with_menu_on_left_click(false)
+        .with_tooltip("CapX — Left-click or Alt+Shift+A to capture")
         .with_icon(icon)
         .build()?;
 
-    let manager = GlobalHotKeyManager::new()?;
+    let hotkey_mgr = GlobalHotKeyManager::new()?;
     let hotkey = HotKey::new(Some(Modifiers::ALT | Modifiers::SHIFT), Code::KeyA);
-    let _ = manager.register(hotkey);
-
+    let _ = hotkey_mgr.register(hotkey);
     let prt_hotkey = HotKey::new(None, Code::PrintScreen);
-    let _ = manager.register(prt_hotkey);
+    let _ = hotkey_mgr.register(prt_hotkey);
 
-    println!("CapX tray daemon running. Press Alt+Shift+A or PrintScreen to capture.");
+    let proxy = event_loop.create_proxy();
+    TrayIconEvent::set_event_handler(Some(move |ev| {
+        let _ = proxy.send_event(UserEvent::Tray(ev));
+    }));
+    let proxy2 = event_loop.create_proxy();
+    MenuEvent::set_event_handler(Some(move |ev| {
+        let _ = proxy2.send_event(UserEvent::Menu(ev));
+    }));
+    let proxy3 = event_loop.create_proxy();
+    GlobalHotKeyEvent::set_event_handler(Some(move |ev| {
+        let _ = proxy3.send_event(UserEvent::HotKey(ev));
+    }));
 
-    let menu_rx = MenuEvent::receiver();
-    let hotkey_rx = GlobalHotKeyEvent::receiver();
+    let mut app = TrayApp {
+        _tray: tray,
+        _hotkey_mgr: hotkey_mgr,
+        hotkey_id: hotkey.id(),
+        prt_hotkey_id: prt_hotkey.id(),
+        capture_id: capture_item.id().clone(),
+        open_folder_id: open_folder_item.id().clone(),
+        update_id: update_item.id().clone(),
+        quit_id: quit_item.id().clone(),
+        save_root: cfg.save_root,
+    };
 
-    loop {
-        if let Ok(event) = menu_rx.try_recv() {
-            if event.id == capture_item.id() {
-                spawn_capture_process();
-            } else if event.id == open_folder_item.id() {
-                open_folder(&cfg.save_root);
-            } else if event.id == update_item.id() {
-                spawn_subcommand("update");
-            } else if event.id == quit_item.id() {
-                break;
-            }
-        }
-
-        if let Ok(event) = hotkey_rx.try_recv()
-            && event.state == HotKeyState::Pressed
-            && (event.id == hotkey.id() || event.id == prt_hotkey.id())
-        {
-            spawn_capture_process();
-        }
-
-        std::thread::sleep(Duration::from_millis(30));
-    }
-
+    event_loop.run_app(&mut app)?;
     Ok(())
 }
 

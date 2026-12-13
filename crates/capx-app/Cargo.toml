@@ -23,3 +23,4 @@ image.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 tray-icon.workspace = true
+winit.workspace = true
