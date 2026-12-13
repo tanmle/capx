@@ -61,6 +61,8 @@ enum Commands {
         #[command(subcommand)]
         action: AutostartAction,
     },
+    /// Open GUI settings window to configure Server URL and API Token
+    Settings,
 }
 
 #[derive(Subcommand)]
@@ -238,6 +240,7 @@ fn main() -> anyhow::Result<()> {
                 );
             }
         },
+        Commands::Settings => run_settings_window(cfg)?,
     }
 
     Ok(())
@@ -411,4 +414,94 @@ pub fn register_url_protocol() -> anyhow::Result<()> {
             .status();
     }
     Ok(())
+}
+
+fn run_settings_window(mut cfg: AppConfig) -> anyhow::Result<()> {
+    let (icon_rgba, icon_size) = tray::build_app_icon_rgba();
+    let options = eframe::NativeOptions {
+        renderer: eframe::Renderer::Wgpu,
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([400.0, 230.0])
+            .with_resizable(false)
+            .with_icon(egui::IconData {
+                rgba: icon_rgba,
+                width: icon_size,
+                height: icon_size,
+            }),
+        ..Default::default()
+    };
+
+    let mut server = cfg.server_url.clone();
+    let mut token = cfg.api_token.clone().unwrap_or_default();
+    let mut saved_msg: Option<String> = None;
+
+    eframe::run_simple_native("CapX Settings", options, move |ctx, _frame| {
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::NONE
+                    .fill(egui::Color32::from_rgb(15, 23, 42))
+                    .inner_margin(egui::Margin::same(18)),
+            )
+            .show(ctx, |ui| {
+                ui.visuals_mut().extreme_bg_color = egui::Color32::from_rgb(30, 41, 59);
+                ui.label(
+                    egui::RichText::new("CapX Server & API Token")
+                        .strong()
+                        .size(16.0)
+                        .color(egui::Color32::WHITE),
+                );
+                ui.add_space(10.0);
+                ui.label(
+                    egui::RichText::new("Server URL")
+                        .size(12.0)
+                        .color(egui::Color32::from_rgb(148, 163, 184)),
+                );
+                ui.add(
+                    egui::TextEdit::singleline(&mut server)
+                        .desired_width(360.0)
+                        .text_color(egui::Color32::WHITE),
+                );
+                ui.add_space(8.0);
+                ui.label(
+                    egui::RichText::new("API Token (CAPX_API_SECRET)")
+                        .size(12.0)
+                        .color(egui::Color32::from_rgb(148, 163, 184)),
+                );
+                ui.add(
+                    egui::TextEdit::singleline(&mut token)
+                        .password(true)
+                        .hint_text("Paste token here...")
+                        .desired_width(360.0)
+                        .text_color(egui::Color32::WHITE),
+                );
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    let save_btn = egui::Button::new(
+                        egui::RichText::new("Save").strong().color(egui::Color32::WHITE),
+                    )
+                    .min_size(egui::vec2(88.0, 30.0))
+                    .fill(egui::Color32::from_rgb(16, 185, 129))
+                    .corner_radius(6.0);
+                    if ui.add(save_btn).clicked() {
+                        cfg.server_url = server.trim().to_string();
+                        cfg.api_token = if token.trim().is_empty() {
+                            None
+                        } else {
+                            Some(token.trim().to_string())
+                        };
+                        match cfg.save(&AppConfig::default_config_path()) {
+                            Ok(()) => saved_msg = Some("✓ Saved!".to_string()),
+                            Err(e) => saved_msg = Some(format!("Error: {e}")),
+                        }
+                    }
+                    if let Some(m) = &saved_msg {
+                        ui.label(
+                            egui::RichText::new(m)
+                                .color(egui::Color32::from_rgb(134, 239, 172)),
+                        );
+                    }
+                });
+            });
+    })
+    .map_err(|e| anyhow::anyhow!("settings error: {e}"))
 }

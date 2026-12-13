@@ -87,6 +87,10 @@ pub struct CapxOverlayApp {
     // Compact style popover (color + S/M/L)
     show_style_popup: bool,
     style_popup_pos: Option<egui::Pos2>,
+    // Token settings popover (GUI, no CLI needed)
+    show_token_popup: bool,
+    token_input: String,
+    server_input: String,
     // Text tool inline input
     pending_text_pos: Option<Point>,
     pending_text_buf: String,
@@ -98,6 +102,8 @@ pub struct CapxOverlayApp {
 
 impl CapxOverlayApp {
     pub fn new(frame: CapturedFrame, config: AppConfig) -> Self {
+        let server_input = config.server_url.clone();
+        let token_input = config.api_token.clone().unwrap_or_default();
         Self {
             frame,
             texture: None,
@@ -128,6 +134,9 @@ impl CapxOverlayApp {
             new_project_name: String::new(),
             show_style_popup: false,
             style_popup_pos: None,
+            show_token_popup: false,
+            token_input,
+            server_input,
             pending_text_pos: None,
             pending_text_buf: String::new(),
             pending_text_edit_idx: None,
@@ -262,9 +271,9 @@ impl CapxOverlayApp {
     }
 
     fn upload_to_myday(&mut self, scale: f32) {
-        let Some(token) = self.config.api_token.clone() else {
-            self.status_message =
-                Some("Set API token first: capx config set-token <TOKEN>".to_string());
+        let Some(token) = self.config.api_token.clone().filter(|t| !t.trim().is_empty()) else {
+            self.show_token_popup = true;
+            self.status_message = Some("Please enter your API token to upload".to_string());
             return;
         };
         let sel = self.selection.unwrap_or_else(|| {
@@ -632,7 +641,7 @@ impl eframe::App for CapxOverlayApp {
         }
 
         // Keyboard shortcuts (when not typing text)
-        if self.pending_text_pos.is_none() && !self.show_project_popup {
+        if self.pending_text_pos.is_none() && !self.show_project_popup && !self.show_token_popup {
             ctx.input(|i| {
                 if i.modifiers.ctrl && i.key_pressed(egui::Key::Z) {
                     self.doc.undo();
@@ -1288,6 +1297,76 @@ impl eframe::App for CapxOverlayApp {
                             let _ = self.config.save(&AppConfig::default_config_path());
                             self.new_project_name.clear();
                             self.show_project_popup = false;
+                        }
+                    });
+                });
+        }
+
+        if self.show_token_popup {
+            egui::Window::new("CapX Server & Token")
+                .title_bar(false)
+                .collapsible(false)
+                .resizable(false)
+                .frame(glass_frame())
+                .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+                .show(ctx, |ui| {
+                    ui.set_width(320.0);
+                    ui.visuals_mut().extreme_bg_color = egui::Color32::from_rgb(30, 41, 59);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new("Server & API Token")
+                                .strong()
+                                .size(13.5)
+                                .color(egui::Color32::WHITE),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if vec_icon_btn(ui, VecIcon::Close, false).clicked() {
+                                self.show_token_popup = false;
+                            }
+                        });
+                    });
+                    ui.separator();
+                    ui.label(
+                        egui::RichText::new("Server URL")
+                            .size(11.5)
+                            .color(egui::Color32::from_rgb(148, 163, 184)),
+                    );
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.server_input)
+                            .desired_width(305.0)
+                            .text_color(egui::Color32::WHITE),
+                    );
+                    ui.add_space(6.0);
+                    ui.label(
+                        egui::RichText::new("API Token (CAPX_API_SECRET)")
+                            .size(11.5)
+                            .color(egui::Color32::from_rgb(148, 163, 184)),
+                    );
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.token_input)
+                            .password(true)
+                            .hint_text("Paste token...")
+                            .desired_width(305.0)
+                            .text_color(egui::Color32::WHITE),
+                    );
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        let save_btn = egui::Button::new(
+                            egui::RichText::new("Save Token")
+                                .strong()
+                                .color(egui::Color32::WHITE),
+                        )
+                        .fill(egui::Color32::from_rgb(16, 185, 129))
+                        .corner_radius(6.0);
+                        if ui.add(save_btn).clicked() && !self.token_input.trim().is_empty() {
+                            self.config.server_url = self.server_input.trim().to_string();
+                            self.config.api_token = Some(self.token_input.trim().to_string());
+                            let _ = self.config.save(&AppConfig::default_config_path());
+                            self.show_token_popup = false;
+                            self.status_message = Some("✓ Saved API token!".to_string());
+                        }
+                        if dark_pill_btn(ui, "Cancel", false).clicked() {
+                            self.show_token_popup = false;
                         }
                     });
                 });

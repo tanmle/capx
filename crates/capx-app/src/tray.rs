@@ -25,6 +25,7 @@ struct TrayApp {
     prt_hotkey_id: u32,
     capture_id: MenuId,
     open_folder_id: MenuId,
+    settings_id: MenuId,
     autostart_item: CheckMenuItem,
     update_id: MenuId,
     quit_id: MenuId,
@@ -51,6 +52,8 @@ impl ApplicationHandler<UserEvent> for TrayApp {
                     spawn_capture_process();
                 } else if m.id == self.open_folder_id {
                     open_folder(&self.save_root);
+                } else if m.id == self.settings_id {
+                    spawn_subcommand("settings");
                 } else if m.id == self.autostart_item.id() {
                     let target = self.autostart_item.is_checked();
                     if crate::autostart::set_enabled(target).is_err() {
@@ -87,6 +90,7 @@ pub fn run_tray_daemon() -> anyhow::Result<()> {
         None,
     );
     let open_folder_item = MenuItem::new("Open Captures Folder", true, None);
+    let settings_item = MenuItem::new("Server & Token Settings...", true, None);
     let autostart_item = CheckMenuItem::new(
         "Launch at Login",
         true,
@@ -98,6 +102,7 @@ pub fn run_tray_daemon() -> anyhow::Result<()> {
     menu.append(&capture_item)?;
     menu.append(&project_item)?;
     menu.append(&open_folder_item)?;
+    menu.append(&settings_item)?;
     menu.append(&autostart_item)?;
     menu.append(&update_item)?;
     menu.append(&quit_item)?;
@@ -136,6 +141,7 @@ pub fn run_tray_daemon() -> anyhow::Result<()> {
         prt_hotkey_id: prt_hotkey.id(),
         capture_id: capture_item.id().clone(),
         open_folder_id: open_folder_item.id().clone(),
+        settings_id: settings_item.id().clone(),
         autostart_item,
         update_id: update_item.id().clone(),
         quit_id: quit_item.id().clone(),
