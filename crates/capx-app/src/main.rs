@@ -209,13 +209,15 @@ fn run_overlay(cfg: AppConfig) -> anyhow::Result<()> {
     let pos_x = frame.monitor.x as f32 / scale;
     let pos_y = frame.monitor.y as f32 / scale;
 
-    // Transparent borderless window prevents DWM exclusive-fullscreen flip flicker on Windows.
+    // Hidden until first wgpu/Metal/DX12 frame is ready to avoid any flash on open.
     let options = eframe::NativeOptions {
+        renderer: eframe::Renderer::Wgpu,
         viewport: egui::ViewportBuilder::default()
             .with_position([pos_x, pos_y])
             .with_inner_size([logical_w, logical_h])
             .with_decorations(false)
             .with_transparent(true)
+            .with_visible(false)
             .with_always_on_top(),
         ..Default::default()
     };

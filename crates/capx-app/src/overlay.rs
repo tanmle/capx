@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::time::{Duration, Instant};
 
 use arboard::{Clipboard, ImageData};
 use capx_capture::CapturedFrame;
@@ -52,6 +53,8 @@ pub struct CapxOverlayApp {
     pending_text_pos: Option<Point>,
     pending_text_buf: String,
     status_message: Option<String>,
+    shown: bool,
+    close_at: Option<Instant>,
 }
 
 impl CapxOverlayApp {
@@ -77,6 +80,8 @@ impl CapxOverlayApp {
             pending_text_pos: None,
             pending_text_buf: String::new(),
             status_message: None,
+            shown: false,
+            close_at: None,
         }
     }
 
@@ -251,6 +256,19 @@ impl eframe::App for CapxOverlayApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         let scale = ctx.pixels_per_point();
 
+        if !self.shown {
+            self.shown = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+        }
+
+        if let Some(deadline) = self.close_at {
+            if Instant::now() >= deadline {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                return;
+            }
+            ctx.request_repaint_after(Duration::from_millis(40));
+        }
+
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             if self.pending_text_pos.is_some() {
                 self.pending_text_pos = None;
@@ -282,8 +300,8 @@ impl eframe::App for CapxOverlayApp {
                     || (i.modifiers.command && i.key_pressed(egui::Key::C))
             });
             if copy_triggered && self.copy_to_clipboard(scale) {
-                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                return;
+                self.status_message = Some("✓ Copied image to clipboard!".to_string());
+                self.close_at = Some(Instant::now() + Duration::from_millis(500));
             }
             if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::S)) {
                 self.save_local(scale);
@@ -592,7 +610,8 @@ impl eframe::App for CapxOverlayApp {
 
                         ui.separator();
                         if ui.button("Copy").clicked() && self.copy_to_clipboard(scale) {
-                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                            self.status_message = Some("✓ Copied image to clipboard!".to_string());
+                            self.close_at = Some(Instant::now() + Duration::from_millis(500));
                         }
                         if ui.button("Save").clicked() {
                             self.save_local(scale);
