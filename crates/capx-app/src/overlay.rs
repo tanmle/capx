@@ -1648,11 +1648,16 @@ fn draw_egui_annotation(painter: &egui::Painter, ann: &Annotation, is_selected: 
         } => {
             let pos = egui::pos2(center.x, center.y);
             painter.circle_filled(pos, *radius, c);
-            painter.text(
+            painter.circle_stroke(
                 pos,
+                *radius,
+                egui::Stroke::new(2.0_f32, egui::Color32::WHITE),
+            );
+            painter.text(
+                pos + egui::vec2(0.0, 0.5),
                 egui::Align2::CENTER_CENTER,
                 number.to_string(),
-                egui::FontId::proportional(14.0),
+                egui::FontId::proportional((*radius * 1.05).max(12.0)),
                 egui::Color32::WHITE,
             );
         }

@@ -130,13 +130,16 @@ pub fn render_composite(
                     radius,
                 } => {
                     let label = number.to_string();
-                    let font_size = (*radius * 1.15).max(12.0);
+                    let font_size = (*radius * 1.05).max(12.0);
+                    let scale = PxScale::from(font_size);
+                    let scaled = font.as_scaled(scale);
+                    let text_w: f32 = label.chars().map(|ch| scaled.h_advance(scaled.glyph_id(ch))).sum();
                     draw_text(
                         &mut result,
                         &font,
                         &label,
-                        center.x - crop_offset.x - (font_size * 0.3 * label.len() as f32),
-                        center.y - crop_offset.y - (font_size * 0.55),
+                        center.x - crop_offset.x - text_w * 0.5,
+                        center.y - crop_offset.y - (scaled.ascent() * 0.55),
                         font_size,
                         Color::WHITE,
                     );
