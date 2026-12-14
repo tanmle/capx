@@ -1944,13 +1944,19 @@ fn draw_egui_annotation(painter: &egui::Painter, ann: &Annotation, is_selected: 
         }
         AnnotationKind::Ellipse { rect, .. } => {
             let center = egui::pos2(rect.x + rect.width * 0.5, rect.y + rect.height * 0.5);
-            let radii = egui::vec2((rect.width * 0.5).max(1.0), (rect.height * 0.5).max(1.0));
-            painter.add(egui::epaint::EllipseShape::stroke(
-                center,
-                radii,
+            let rx = (rect.width * 0.5).max(1.0);
+            let ry = (rect.height * 0.5).max(1.0);
+            let pts: Vec<egui::Pos2> = (0..64)
+                .map(|i| {
+                    let t = (i as f32) * std::f32::consts::TAU / 64.0;
+                    egui::pos2(center.x + rx * t.cos(), center.y + ry * t.sin())
+                })
+                .collect();
+            painter.add(egui::Shape::closed_line(
+                pts.clone(),
                 egui::Stroke::new(stroke.width + 2.5, egui::Color32::from_white_alpha(200)),
             ));
-            painter.add(egui::epaint::EllipseShape::stroke(center, radii, stroke));
+            painter.add(egui::Shape::closed_line(pts, stroke));
         }
         AnnotationKind::Highlight { rect } => {
             let r = egui::Rect::from_min_size(
