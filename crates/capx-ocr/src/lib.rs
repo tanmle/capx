@@ -122,6 +122,46 @@ pub fn is_sensitive_token(raw: &str) -> bool {
 }
 
 #[cfg(windows)]
+fn preprocess_for_ocr(img: &RgbaImage) -> (RgbaImage, f32) {
+    // Sample luminance to detect dark-mode UIs; Windows.Media.Ocr performs much better
+    // on dark-text-on-light-background.
+    let mut sum_luma: u64 = 0;
+    let mut samples: u64 = 0;
+    let step_x = (img.width() / 32).max(1);
+    let step_y = (img.height() / 32).max(1);
+    for y in (0..img.height()).step_by(step_y as usize) {
+        for x in (0..img.width()).step_by(step_x as usize) {
+            let p = img.get_pixel(x, y);
+            let luma = (299 * p[0] as u64 + 587 * p[1] as u64 + 114 * p[2] as u64) / 1000;
+            sum_luma += luma;
+            samples += 1;
+        }
+    }
+    let is_dark_bg = samples > 0 && (sum_luma / samples) < 115;
+
+    let mut normalized = img.clone();
+    if is_dark_bg {
+        for p in normalized.pixels_mut() {
+            p[0] = 255 - p[0];
+            p[1] = 255 - p[1];
+            p[2] = 255 - p[2];
+        }
+    }
+
+    if normalized.width() <= 1800 && normalized.height() <= 1200 {
+        let upscaled = image::imageops::resize(
+            &normalized,
+            normalized.width() * 2,
+            normalized.height() * 2,
+            image::imageops::FilterType::CatmullRom,
+        );
+        (upscaled, 2.0)
+    } else {
+        (normalized, 1.0)
+    }
+}
+
+#[cfg(windows)]
 fn recognize_windows(img: &RgbaImage) -> Result<OcrResult, OcrError> {
     use windows::Graphics::Imaging::{BitmapAlphaMode, BitmapPixelFormat, SoftwareBitmap};
     use windows::Media::Ocr::OcrEngine;
@@ -130,9 +170,10 @@ fn recognize_windows(img: &RgbaImage) -> Result<OcrResult, OcrError> {
     let engine = OcrEngine::TryCreateFromUserProfileLanguages()
         .map_err(|e| OcrError::Unavailable(e.to_string()))?;
 
-    let w = img.width() as i32;
-    let h = img.height() as i32;
-    let ibuffer = CryptographicBuffer::CreateFromByteArray(img.as_raw())
+    let (prepared, scale) = preprocess_for_ocr(img);
+    let w = prepared.width() as i32;
+    let h = prepared.height() as i32;
+    let ibuffer = CryptographicBuffer::CreateFromByteArray(prepared.as_raw())
         .map_err(|e| OcrError::Failed(e.to_string()))?;
 
     let bitmap = SoftwareBitmap::CreateCopyFromBuffer(
@@ -159,27 +200,41 @@ fn recognize_windows(img: &RgbaImage) -> Result<OcrResult, OcrError> {
         .join()
         .map_err(|e| OcrError::Failed(e.to_string()))?;
 
-    let full_text = res
-        .Text()
-        .map(|s| s.to_string())
-        .unwrap_or_default();
-
     let mut words = Vec::new();
+    let mut line_strings = Vec::new();
     if let Ok(lines) = res.Lines() {
         for line in lines {
+            let mut cur_line = Vec::new();
             if let Ok(line_words) = line.Words() {
                 for word in line_words {
                     let text = word.Text().map(|s| s.to_string()).unwrap_or_default();
+                    if !text.is_empty() {
+                        cur_line.push(text.clone());
+                    }
                     if let Ok(r) = word.BoundingRect() {
                         words.push(OcrWord {
                             text,
-                            rect: Rect::new(r.X, r.Y, r.Width, r.Height),
+                            rect: Rect::new(
+                                r.X / scale,
+                                r.Y / scale,
+                                r.Width / scale,
+                                r.Height / scale,
+                            ),
                         });
                     }
                 }
             }
+            if !cur_line.is_empty() {
+                line_strings.push(cur_line.join(" "));
+            }
         }
     }
+
+    let full_text = if !line_strings.is_empty() {
+        line_strings.join("\n")
+    } else {
+        res.Text().map(|s| s.to_string()).unwrap_or_default()
+    };
 
     Ok(OcrResult { full_text, words })
 }
@@ -201,6 +256,7 @@ guard let nsImg = NSImage(contentsOf: url),
 let req = VNRecognizeTextRequest()
 req.recognitionLevel = .accurate
 req.usesLanguageCorrection = true
+req.recognitionLanguages = ["vi-VN", "en-US"]
 let handler = VNImageRequestHandler(cgImage: cgImg, options: [:])
 try handler.perform([req])
 let w = Double(cgImg.width)
