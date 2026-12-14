@@ -4,7 +4,7 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use capx_capture::capture_primary_monitor;
-use capx_sync::AppConfig;
+use capx_sync::{AppConfig, updater};
 use eframe::egui;
 use global_hotkey::hotkey::{Code, HotKey, Modifiers};
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
@@ -20,6 +20,7 @@ enum TrayMsg {
     OpenSettings,
     ToggleAutostart,
     CheckUpdate,
+    Toast(String),
     Quit,
 }
 
@@ -36,6 +37,7 @@ struct ResidentTrayApp {
     _tray: TrayIcon,
     _hotkey_mgr: GlobalHotKeyManager,
     autostart_item: CheckMenuItem,
+    tx: mpsc::Sender<TrayMsg>,
     rx: mpsc::Receiver<TrayMsg>,
     save_root: PathBuf,
 
@@ -53,6 +55,13 @@ struct ResidentTrayApp {
 }
 
 impl ResidentTrayApp {
+    fn show_toast(&mut self, ctx: &egui::Context, msg: String, ms: u64) {
+        self.toast = Some((msg, Instant::now() + Duration::from_millis(ms)));
+        let toast_id = egui::ViewportId::from_hash_of("capx_floating_toast");
+        ctx.send_viewport_cmd_to(toast_id, egui::ViewportCommand::Visible(true));
+        ctx.request_repaint();
+    }
+
     fn trigger_capture(&mut self, ctx: &egui::Context) {
         let cfg = AppConfig::load_or_default(&AppConfig::default_config_path());
         if let Ok(frame) = capture_primary_monitor() {
@@ -97,7 +106,50 @@ impl eframe::App for ResidentTrayApp {
                         self.autostart_item.set_checked(!target);
                     }
                 }
-                TrayMsg::CheckUpdate => spawn_subcommand("update"),
+                TrayMsg::CheckUpdate => {
+                    self.show_toast(ctx, "Checking for updates...".to_string(), 2500);
+                    let tx = self.tx.clone();
+                    let ctx_bg = ctx.clone();
+                    std::thread::spawn(move || {
+                        let current = env!("CARGO_PKG_VERSION");
+                        match updater::check_for_update(current) {
+                            Ok(None) => {
+                                let _ = tx.send(TrayMsg::Toast(format!(
+                                    "CapX v{current} is up to date"
+                                )));
+                            }
+                            Ok(Some(avail)) => {
+                                let _ = tx.send(TrayMsg::Toast(format!(
+                                    "Downloading CapX v{}...",
+                                    avail.version
+                                )));
+                                ctx_bg.request_repaint();
+                                match updater::apply_self_update(&avail.url, &avail.sha256) {
+                                    Ok(_) => {
+                                        let _ = tx.send(TrayMsg::Toast(format!(
+                                            "Updated to v{} - restart CapX",
+                                            avail.version
+                                        )));
+                                    }
+                                    Err(e) => {
+                                        let _ = tx.send(TrayMsg::Toast(format!(
+                                            "Update failed: {e}"
+                                        )));
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                let _ = tx.send(TrayMsg::Toast(format!(
+                                    "Update check failed: {e}"
+                                )));
+                            }
+                        }
+                        ctx_bg.request_repaint();
+                    });
+                }
+                TrayMsg::Toast(msg) => {
+                    self.show_toast(ctx, msg, 2800);
+                }
                 TrayMsg::Quit => {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                     return;
@@ -424,6 +476,7 @@ pub fn run_tray_daemon() -> anyhow::Result<()> {
                 _tray: tray,
                 _hotkey_mgr: hotkey_mgr,
                 autostart_item,
+                tx,
                 rx,
                 save_root,
                 overlay: None,
