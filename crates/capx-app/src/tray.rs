@@ -117,7 +117,7 @@ impl eframe::App for ResidentTrayApp {
                 self.overlay_visible = false;
                 ctx.send_viewport_cmd_to(overlay_id, egui::ViewportCommand::Visible(false));
                 if let Some(msg) = toast {
-                    self.toast = Some((msg, Instant::now() + Duration::from_millis(1600)));
+                    self.toast = Some((msg, Instant::now() + Duration::from_millis(1400)));
                 }
                 ctx.request_repaint();
             }
@@ -131,8 +131,8 @@ impl eframe::App for ResidentTrayApp {
                 ctx.send_viewport_cmd_to(toast_id, egui::ViewportCommand::Visible(false));
             } else {
                 let toast_id = egui::ViewportId::from_hash_of("capx_floating_toast");
-                let toast_w = 340.0_f32;
-                let toast_h = 42.0_f32;
+                let toast_w = (msg.len() as f32 * 7.5 + 48.0).clamp(190.0, 320.0);
+                let toast_h = 34.0_f32;
                 let mon_w = self.overlay_bounds.1[0].max(1280.0);
                 let tx = (mon_w - toast_w) * 0.5;
                 let builder = egui::ViewportBuilder::default()
@@ -148,21 +148,38 @@ impl eframe::App for ResidentTrayApp {
                     egui::CentralPanel::default()
                         .frame(
                             egui::Frame::NONE
-                                .fill(egui::Color32::from_rgba_unmultiplied(15, 23, 42, 242))
+                                .fill(egui::Color32::from_rgba_unmultiplied(15, 23, 42, 238))
                                 .stroke(egui::Stroke::new(
                                     1.0_f32,
-                                    egui::Color32::from_rgb(34, 197, 94),
+                                    egui::Color32::from_rgb(51, 65, 85),
                                 ))
-                                .corner_radius(12.0)
-                                .inner_margin(egui::Margin::symmetric(14, 10)),
+                                .corner_radius(17.0)
+                                .inner_margin(egui::Margin::symmetric(14, 7)),
                         )
                         .show(ui_ctx, |ui| {
-                            ui.centered_and_justified(|ui| {
+                            ui.horizontal_centered(|ui| {
+                                // Crisp vector green checkmark (zero tofu box)
+                                let (chk_rect, _) = ui.allocate_exact_size(
+                                    egui::vec2(14.0, 14.0),
+                                    egui::Sense::hover(),
+                                );
+                                let c = chk_rect.center();
+                                let s = egui::Stroke::new(
+                                    2.0_f32,
+                                    egui::Color32::from_rgb(34, 197, 94),
+                                );
+                                ui.painter().line_segment(
+                                    [c + egui::vec2(-5.0, 0.0), c + egui::vec2(-1.5, 3.5)],
+                                    s,
+                                );
+                                ui.painter().line_segment(
+                                    [c + egui::vec2(-1.5, 3.5), c + egui::vec2(5.0, -4.0)],
+                                    s,
+                                );
                                 ui.label(
                                     egui::RichText::new(&msg)
-                                        .strong()
-                                        .size(13.0)
-                                        .color(egui::Color32::from_rgb(134, 239, 172)),
+                                        .size(12.5)
+                                        .color(egui::Color32::from_rgb(241, 245, 249)),
                                 );
                             });
                         });

@@ -381,7 +381,11 @@ impl CapxOverlayApp {
                             if let Ok(mut cb) = Clipboard::new() {
                                 let _ = cb.set_text(updated.share_url.clone());
                             }
-                            return Some(format!("✓ Updated link: {}", updated.share_url));
+                            let short_display = updated
+                                .share_url
+                                .trim_start_matches("https://www.")
+                                .trim_start_matches("https://");
+                            return Some(format!("Link copied: {short_display}"));
                         }
                         Err(e) => self.status_message = Some(format!("Update failed: {e}")),
                     }
@@ -408,7 +412,11 @@ impl CapxOverlayApp {
                             if let Ok(mut cb) = Clipboard::new() {
                                 let _ = cb.set_text(uploaded.share_url.clone());
                             }
-                            return Some(format!("✓ Uploaded & copied: {}", uploaded.share_url));
+                            let short_display = uploaded
+                                .share_url
+                                .trim_start_matches("https://www.")
+                                .trim_start_matches("https://");
+                            return Some(format!("Link copied: {short_display}"));
                         }
                         Err(e) => self.status_message = Some(format!("Upload failed: {e}")),
                     },
@@ -707,7 +715,7 @@ impl CapxOverlayApp {
             });
             if copy_triggered && self.copy_to_clipboard(scale) {
                 return OverlayOutcome::Close {
-                    toast: Some("✓ Copied image to clipboard!".to_string()),
+                    toast: Some("Copied to clipboard".to_string()),
                 };
             }
             if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::S)) {
@@ -1125,7 +1133,7 @@ impl CapxOverlayApp {
                             && self.copy_to_clipboard(scale)
                         {
                             outcome = OverlayOutcome::Close {
-                                toast: Some("✓ Copied image to clipboard!".to_string()),
+                                toast: Some("Copied to clipboard".to_string()),
                             };
                         }
                         if vec_icon_btn(ui, VecIcon::Save, false)
@@ -1413,7 +1421,7 @@ impl CapxOverlayApp {
                             self.config.api_token = Some(self.token_input.trim().to_string());
                             let _ = self.config.save(&AppConfig::default_config_path());
                             self.show_token_popup = false;
-                            self.status_message = Some("✓ Saved API token!".to_string());
+                            self.status_message = Some("Saved API token".to_string());
                         }
                         if dark_pill_btn(ui, "Cancel", false).clicked() {
                             self.show_token_popup = false;
