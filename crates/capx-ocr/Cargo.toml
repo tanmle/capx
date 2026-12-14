@@ -1,0 +1,13 @@
+[package]
+name = "capx-ocr"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+capx-core = { path = "../capx-core" }
+image.workspace = true
+thiserror.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows.workspace = true

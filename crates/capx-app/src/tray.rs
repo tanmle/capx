@@ -23,6 +23,15 @@ enum TrayMsg {
     Quit,
 }
 
+struct PinnedWindow {
+    id: egui::ViewportId,
+    width: u32,
+    height: u32,
+    zoom: f32,
+    texture: Option<egui::TextureHandle>,
+    raw_rgba: Vec<u8>,
+}
+
 struct ResidentTrayApp {
     _tray: TrayIcon,
     _hotkey_mgr: GlobalHotKeyManager,
@@ -34,6 +43,10 @@ struct ResidentTrayApp {
     overlay: Option<CapxOverlayApp>,
     overlay_visible: bool,
     overlay_bounds: ([f32; 2], [f32; 2]),
+
+    // Pinned floating reference windows
+    pinned_windows: Vec<PinnedWindow>,
+    next_pin_id: u64,
 
     // Non-blocking floating desktop toast (shown AFTER overlay closes)
     toast: Option<(String, Instant)>,
@@ -108,20 +121,109 @@ impl eframe::App for ResidentTrayApp {
             ctx.show_viewport_immediate(overlay_id, builder, |ui_ctx, _class| {
                 if let Some(ov) = &mut self.overlay {
                     let res = ov.render_overlay_ui(ui_ctx);
-                    if let OverlayOutcome::Close { .. } = res {
+                    if !matches!(res, OverlayOutcome::Continue) {
                         close_outcome = Some(res);
                     }
                 }
             });
 
-            if let Some(OverlayOutcome::Close { toast }) = close_outcome {
-                self.overlay_visible = false;
-                ctx.send_viewport_cmd_to(overlay_id, egui::ViewportCommand::Visible(false));
-                if let Some(msg) = toast {
-                    self.toast = Some((msg, Instant::now() + Duration::from_millis(1400)));
+            match close_outcome {
+                Some(OverlayOutcome::Close { toast }) => {
+                    self.overlay_visible = false;
+                    ctx.send_viewport_cmd_to(overlay_id, egui::ViewportCommand::Visible(false));
+                    if let Some(msg) = toast {
+                        self.toast = Some((msg, Instant::now() + Duration::from_millis(1400)));
+                    }
+                    ctx.request_repaint();
                 }
-                ctx.request_repaint();
+                Some(OverlayOutcome::Pin { image }) => {
+                    self.overlay_visible = false;
+                    ctx.send_viewport_cmd_to(overlay_id, egui::ViewportCommand::Visible(false));
+                    self.next_pin_id += 1;
+                    let pin_id = egui::ViewportId::from_hash_of(format!(
+                        "capx_pin_{}",
+                        self.next_pin_id
+                    ));
+                    let (w, h) = image.dimensions();
+                    self.pinned_windows.push(PinnedWindow {
+                        id: pin_id,
+                        width: w,
+                        height: h,
+                        zoom: 1.0,
+                        texture: None,
+                        raw_rgba: image.into_raw(),
+                    });
+                    ctx.request_repaint();
+                }
+                _ => {}
             }
+        }
+
+        // 1b. Floating Pin-to-Screen Reference Windows
+        let mut to_unpin: Vec<egui::ViewportId> = Vec::new();
+        for pin in &mut self.pinned_windows {
+            let win_w = (pin.width as f32 * pin.zoom).clamp(80.0, 1400.0);
+            let win_h = (pin.height as f32 * pin.zoom).clamp(60.0, 900.0);
+            let builder = egui::ViewportBuilder::default()
+                .with_inner_size([win_w, win_h])
+                .with_decorations(false)
+                .with_always_on_top()
+                .with_resizable(false);
+
+            let pin_id = pin.id;
+            ctx.show_viewport_immediate(pin_id, builder, |ui_ctx, _class| {
+                let tex = pin.texture.get_or_insert_with(|| {
+                    let color_img = egui::ColorImage::from_rgba_unmultiplied(
+                        [pin.width as usize, pin.height as usize],
+                        &pin.raw_rgba,
+                    );
+                    ui_ctx.load_texture("capx_pin_tex", color_img, egui::TextureOptions::LINEAR)
+                });
+                let tex_id = tex.id();
+
+                if ui_ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    to_unpin.push(pin_id);
+                }
+                let scroll = ui_ctx.input(|i| i.smooth_scroll_delta.y);
+                if scroll.abs() > 0.1 {
+                    pin.zoom = (pin.zoom + scroll * 0.002).clamp(0.3, 3.0);
+                    ui_ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(
+                        (pin.width as f32 * pin.zoom).clamp(80.0, 1400.0),
+                        (pin.height as f32 * pin.zoom).clamp(60.0, 900.0),
+                    )));
+                }
+
+                egui::CentralPanel::default()
+                    .frame(
+                        egui::Frame::NONE
+                            .stroke(egui::Stroke::new(
+                                1.5_f32,
+                                egui::Color32::from_rgb(99, 102, 241),
+                            )),
+                    )
+                    .show(ui_ctx, |ui| {
+                        let rect = ui.max_rect();
+                        ui.painter().image(
+                            tex_id,
+                            rect,
+                            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                            egui::Color32::WHITE,
+                        );
+                        let resp = ui.interact(rect, ui.id(), egui::Sense::click_and_drag());
+                        if resp.drag_started() {
+                            ui_ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                        }
+                        if resp.double_clicked() || resp.secondary_clicked() {
+                            to_unpin.push(pin_id);
+                        }
+                    });
+            });
+        }
+        if !to_unpin.is_empty() {
+            for id in &to_unpin {
+                ctx.send_viewport_cmd_to(*id, egui::ViewportCommand::Close);
+            }
+            self.pinned_windows.retain(|p| !to_unpin.contains(&p.id));
         }
 
         // 2. Non-blocking Floating Toast Viewport (stays 1.6s AFTER overlay vanishes)
@@ -323,6 +425,8 @@ pub fn run_tray_daemon() -> anyhow::Result<()> {
                 overlay: None,
                 overlay_visible: false,
                 overlay_bounds: ([0.0, 0.0], [1920.0, 1080.0]),
+                pinned_windows: Vec::new(),
+                next_pin_id: 0,
                 toast: None,
             }))
         }),

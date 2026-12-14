@@ -13,6 +13,7 @@ anyhow.workspace = true
 arboard.workspace = true
 capx-capture = { path = "../capx-capture" }
 capx-core = { path = "../capx-core" }
+capx-ocr = { path = "../capx-ocr" }
 capx-render = { path = "../capx-render" }
 capx-sync = { path = "../capx-sync" }
 clap.workspace = true

@@ -18,6 +18,7 @@ use eframe::egui;
 pub enum OverlayOutcome {
     Continue,
     Close { toast: Option<String> },
+    Pin { image: image::RgbaImage },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -97,6 +98,7 @@ pub struct CapxOverlayApp {
     show_token_popup: bool,
     token_input: String,
     server_input: String,
+    expires_in_hours: Option<u32>,
     // Text tool inline input
     pending_text_pos: Option<Point>,
     pending_text_buf: String,
@@ -143,6 +145,7 @@ impl CapxOverlayApp {
             show_token_popup: false,
             token_input,
             server_input,
+            expires_in_hours: None,
             pending_text_pos: None,
             pending_text_buf: String::new(),
             pending_text_edit_idx: None,
@@ -363,6 +366,10 @@ impl CapxOverlayApp {
         } else {
             None
         };
+        let ocr_text_opt = capx_ocr::recognize_rgba(&base_cropped)
+            .ok()
+            .map(|r| r.full_text)
+            .filter(|t| !t.trim().is_empty());
 
         let rendered_res = render_composite(
             &base_cropped,
@@ -400,6 +407,8 @@ impl CapxOverlayApp {
                             "image/webp",
                             base_bytes_opt.as_deref(),
                             anns_json_opt.as_deref(),
+                            ocr_text_opt.as_deref(),
+                            self.expires_in_hours,
                         )
                     }) {
                         Ok(uploaded) => {
@@ -427,6 +436,71 @@ impl CapxOverlayApp {
             Err(e) => self.status_message = Some(format!("Render failed: {e}")),
         }
         None
+    }
+
+    fn run_ocr_copy(&mut self, scale: f32) -> Option<String> {
+        match self
+            .render_selected_region(scale)
+            .and_then(|img| capx_ocr::recognize_rgba(&img).map_err(|e| anyhow::anyhow!("{e}")))
+        {
+            Ok(res) => {
+                let text = res.full_text.trim().to_string();
+                if text.is_empty() {
+                    self.status_message = Some("No text detected in selection".to_string());
+                    None
+                } else {
+                    if let Ok(mut cb) = Clipboard::new() {
+                        let _ = cb.set_text(text.clone());
+                    }
+                    Some(format!("Copied {} chars (OCR)", text.chars().count()))
+                }
+            }
+            Err(e) => {
+                self.status_message = Some(format!("OCR failed: {e}"));
+                None
+            }
+        }
+    }
+
+    fn run_auto_redact_pii(&mut self, scale: f32) {
+        let sel = self.selection.unwrap_or_else(|| {
+            Rect::new(
+                0.0,
+                0.0,
+                self.frame.image.width() as f32 / scale,
+                self.frame.image.height() as f32 / scale,
+            )
+        });
+        let phys_rect = sel.to_physical(scale);
+        let cropped = self.frame.crop(phys_rect);
+        match capx_ocr::recognize_rgba(&cropped) {
+            Ok(res) => {
+                let pii_boxes = capx_ocr::detect_pii_boxes(&res.words);
+                if pii_boxes.is_empty() {
+                    self.status_message = Some("No PII/secrets detected".to_string());
+                    return;
+                }
+                let inv = if scale > 0.0 { 1.0 / scale } else { 1.0 };
+                let count = pii_boxes.len();
+                for b in pii_boxes {
+                    let logical = Rect::new(
+                        sel.x + b.x * inv,
+                        sel.y + b.y * inv,
+                        b.width * inv,
+                        b.height * inv,
+                    );
+                    self.doc.apply(EditCommand::Add(Annotation::new(
+                        AnnotationKind::Pixelate {
+                            rect: logical,
+                            block_size: 12,
+                        },
+                        StrokeStyle::default(),
+                    )));
+                }
+                self.status_message = Some(format!("Masked {count} sensitive items"));
+            }
+            Err(e) => self.status_message = Some(format!("PII scan failed: {e}")),
+        }
     }
 
     fn build_preview_annotation(&self) -> Option<Annotation> {
@@ -727,6 +801,32 @@ impl CapxOverlayApp {
             {
                 return OverlayOutcome::Close { toast: Some(msg) };
             }
+            if (self.selection.is_none() || self.selecting_anchor.is_some())
+                && ctx.input(|i| !i.modifiers.any() && i.key_pressed(egui::Key::C))
+                && let Some(hover) = ctx.pointer_hover_pos()
+                && let Some(col) =
+                    self.frame.sample_pixel((hover.x * scale) as u32, (hover.y * scale) as u32)
+            {
+                let hex = col.to_hex();
+                if let Ok(mut cb) = Clipboard::new() {
+                    let _ = cb.set_text(hex.clone());
+                }
+                return OverlayOutcome::Close {
+                    toast: Some(format!("Copied HEX {hex}")),
+                };
+            }
+            if self.selection.is_some()
+                && ctx.input(|i| !i.modifiers.any() && i.key_pressed(egui::Key::O))
+                && let Some(msg) = self.run_ocr_copy(scale)
+            {
+                return OverlayOutcome::Close { toast: Some(msg) };
+            }
+            if self.selection.is_some()
+                && ctx.input(|i| !i.modifiers.any() && i.key_pressed(egui::Key::P))
+                && let Ok(img) = self.render_selected_region(scale)
+            {
+                return OverlayOutcome::Pin { image: img };
+            }
         }
 
         let tex_id = self.ensure_texture(ctx).id();
@@ -921,32 +1021,88 @@ impl CapxOverlayApp {
                     }
                 }
 
-                // 5. Pixel & HEX color HUD near cursor (when selecting)
+                // 5. 11x11 Pixel Loupe Magnifier + HEX color HUD near cursor (when selecting)
                 if (self.selection.is_none() || self.selecting_anchor.is_some())
                     && let Some(hover) = ctx.pointer_hover_pos()
                 {
-                    let px = (hover.x * scale) as u32;
-                    let py = (hover.y * scale) as u32;
-                    if let Some(col) = self.frame.sample_pixel(px, py) {
+                    let px = (hover.x * scale) as i32;
+                    let py = (hover.y * scale) as i32;
+                    if px >= 0 && py >= 0
+                        && let Some(col) = self.frame.sample_pixel(px as u32, py as u32)
+                    {
                         let hex = col.to_hex();
-                        let label_pos = egui::pos2(
-                            (hover.x + 16.0).min(screen_rect.max.x - 148.0),
-                            (hover.y + 16.0).min(screen_rect.max.y - 36.0),
+                        let hud_w = 148.0_f32;
+                        let loupe_size = 88.0_f32;
+                        let total_h = loupe_size + 30.0;
+                        let base_x = (hover.x + 18.0).min(screen_rect.max.x - hud_w - 8.0);
+                        let base_y = (hover.y + 18.0).min(screen_rect.max.y - total_h - 8.0);
+
+                        // Background card
+                        let card_rect = egui::Rect::from_min_size(
+                            egui::pos2(base_x, base_y),
+                            egui::vec2(hud_w, total_h),
                         );
                         painter.rect_filled(
-                            egui::Rect::from_min_size(label_pos, egui::vec2(138.0, 26.0)),
-                            6.0,
-                            egui::Color32::from_rgba_unmultiplied(15, 23, 42, 230),
+                            card_rect,
+                            8.0,
+                            egui::Color32::from_rgba_unmultiplied(15, 23, 42, 238),
                         );
+                        painter.rect_stroke(
+                            card_rect,
+                            8.0,
+                            egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(51, 65, 85)),
+                            egui::StrokeKind::Inside,
+                        );
+
+                        // 11x11 zoomed pixel grid
+                        let grid_origin = egui::pos2(base_x + (hud_w - loupe_size) * 0.5, base_y + 6.0);
+                        let cell = 8.0_f32;
+                        for dy in -5..=5 {
+                            for dx in -5..=5 {
+                                let sx = (px + dx).max(0) as u32;
+                                let sy = (py + dy).max(0) as u32;
+                                if let Some(sc) = self.frame.sample_pixel(sx, sy) {
+                                    let cell_rect = egui::Rect::from_min_size(
+                                        egui::pos2(
+                                            grid_origin.x + (dx + 5) as f32 * cell,
+                                            grid_origin.y + (dy + 5) as f32 * cell,
+                                        ),
+                                        egui::vec2(cell, cell),
+                                    );
+                                    painter.rect_filled(
+                                        cell_rect,
+                                        0.0,
+                                        egui::Color32::from_rgb(sc.r, sc.g, sc.b),
+                                    );
+                                }
+                            }
+                        }
+                        // Center pixel crosshair
+                        let center_cell = egui::Rect::from_min_size(
+                            egui::pos2(grid_origin.x + 5.0 * cell, grid_origin.y + 5.0 * cell),
+                            egui::vec2(cell, cell),
+                        );
+                        painter.rect_stroke(
+                            center_cell,
+                            0.0,
+                            egui::Stroke::new(1.5_f32, egui::Color32::WHITE),
+                            egui::StrokeKind::Outside,
+                        );
+
+                        // HEX & coordinates footer
+                        let footer_y = base_y + loupe_size + 10.0;
                         painter.rect_filled(
-                            egui::Rect::from_min_size(label_pos + egui::vec2(6.0, 6.0), egui::vec2(14.0, 14.0)),
+                            egui::Rect::from_min_size(
+                                egui::pos2(base_x + 8.0, footer_y),
+                                egui::vec2(14.0, 14.0),
+                            ),
                             3.0,
                             egui::Color32::from_rgb(col.r, col.g, col.b),
                         );
                         painter.text(
-                            label_pos + egui::vec2(26.0, 6.0),
+                            egui::pos2(base_x + 28.0, footer_y + 1.0),
                             egui::Align2::LEFT_TOP,
-                            format!("{px},{py} {hex}"),
+                            format!("{hex} [C]"),
                             egui::FontId::monospace(11.0),
                             egui::Color32::WHITE,
                         );
@@ -1074,7 +1230,7 @@ impl CapxOverlayApp {
                 });
 
             // 6b. Compact Horizontal Bottom Action Bar (right-aligned to sel.right())
-            let h_w = 340.0_f32.min(screen_size.x - 16.0);
+            let h_w = 540.0_f32.min(screen_size.x - 16.0);
             let h_h = 36.0_f32;
             let h_x = (sel.right() - h_w).clamp(6.0, (screen_size.x - h_w - 6.0).max(6.0));
             let h_y = if sel.bottom() + h_h + 10.0 <= screen_size.y {
@@ -1142,6 +1298,43 @@ impl CapxOverlayApp {
                             .clicked()
                         {
                             self.save_local(scale);
+                        }
+                        if dark_pill_btn(ui, "OCR", false)
+                            .on_hover_text("Extract & copy text offline (O)")
+                            .clicked()
+                            && let Some(msg) = self.run_ocr_copy(scale)
+                        {
+                            outcome = OverlayOutcome::Close { toast: Some(msg) };
+                        }
+                        if dark_pill_btn(ui, "PII", false)
+                            .on_hover_text("Auto-redact emails, API keys & phones")
+                            .clicked()
+                        {
+                            self.run_auto_redact_pii(scale);
+                        }
+                        if dark_pill_btn(ui, "Pin", false)
+                            .on_hover_text("Pin floating window on screen (P)")
+                            .clicked()
+                            && let Ok(img) = self.render_selected_region(scale)
+                        {
+                            outcome = OverlayOutcome::Pin { image: img };
+                        }
+                        let exp_lbl = match self.expires_in_hours {
+                            None => "∞",
+                            Some(1) => "1h",
+                            Some(24) => "24h",
+                            _ => "7d",
+                        };
+                        if dark_pill_btn(ui, exp_lbl, self.expires_in_hours.is_some())
+                            .on_hover_text("Link expiration (Never / 1h / 24h / 7d)")
+                            .clicked()
+                        {
+                            self.expires_in_hours = match self.expires_in_hours {
+                                None => Some(1),
+                                Some(1) => Some(24),
+                                Some(24) => Some(168),
+                                _ => None,
+                            };
                         }
                         let upload_btn = egui::Button::new(
                             egui::RichText::new("Upload")

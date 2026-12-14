@@ -254,7 +254,7 @@ impl MyDayClient {
             .collect())
     }
 
-    /// Uploads an encoded image to `myday.io.vn` via multipart POST (with optional base image + vector annotations) and returns its short URL.
+    /// Uploads an encoded image to `myday.io.vn` via multipart POST (with optional base image, vector annotations, OCR text, and expiry) and returns its short URL.
     pub fn upload_screenshot(
         &self,
         record: &CaptureRecord,
@@ -262,6 +262,8 @@ impl MyDayClient {
         mime_type: &str,
         base_bytes: Option<&[u8]>,
         annotations_json: Option<&str>,
+        ocr_text: Option<&str>,
+        expires_in_hours: Option<u32>,
     ) -> Result<UploadedScreenshot, SyncError> {
         let file_name = record
             .local_path
@@ -289,6 +291,14 @@ impl MyDayClient {
         }
         if let Some(ann_json) = annotations_json {
             form = form.text("annotations_json", ann_json.to_string());
+        }
+        if let Some(ocr) = ocr_text {
+            if !ocr.trim().is_empty() {
+                form = form.text("ocr_text", ocr.to_string());
+            }
+        }
+        if let Some(hours) = expires_in_hours {
+            form = form.text("expires_in_hours", hours.to_string());
         }
         if let Some(remote_id) = &record.remote_project_id {
             form = form.text("remote_project_id", remote_id.clone());

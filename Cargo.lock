@@ -471,6 +471,7 @@ dependencies = [
  "arboard",
  "capx-capture",
  "capx-core",
+ "capx-ocr",
  "capx-render",
  "capx-sync",
  "clap",
@@ -503,6 +504,16 @@ dependencies = [
  "chrono",
  "serde",
  "uuid",
+]
+
+[[package]]
+name = "capx-ocr"
+version = "0.1.0"
+dependencies = [
+ "capx-core",
+ "image",
+ "thiserror 2.0.21",
+ "windows 0.62.2",
 ]
 
 [[package]]
