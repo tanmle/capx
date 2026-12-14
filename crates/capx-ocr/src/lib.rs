@@ -128,6 +128,9 @@ pub fn is_sensitive_token(raw: &str) -> bool {
 
 #[cfg(windows)]
 fn find_tesseract_exe() -> Option<std::path::PathBuf> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
     let candidates = [
         std::path::PathBuf::from(r"C:\Program Files\Tesseract-OCR\tesseract.exe"),
         std::path::PathBuf::from(r"C:\Program Files (x86)\Tesseract-OCR\tesseract.exe"),
@@ -146,7 +149,54 @@ fn find_tesseract_exe() -> Option<std::path::PathBuf> {
             return Some(p);
         }
     }
-    Some(std::path::PathBuf::from("tesseract"))
+    if let Ok(out) = std::process::Command::new("where.exe")
+        .creation_flags(CREATE_NO_WINDOW)
+        .arg("tesseract")
+        .output()
+    {
+        if out.status.success() {
+            let line = String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .next()
+                .map(|s| s.trim().to_string())
+                .unwrap_or_default();
+            if !line.is_empty() {
+                return Some(std::path::PathBuf::from(line));
+            }
+        }
+    }
+    None
+}
+
+#[cfg(windows)]
+fn trigger_tesseract_background_install() {
+    use std::os::windows::process::CommandExt;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    static STARTED: AtomicBool = AtomicBool::new(false);
+
+    if STARTED.swap(true, Ordering::SeqCst) {
+        return;
+    }
+
+    std::thread::spawn(|| {
+        let _ = std::process::Command::new("winget")
+            .creation_flags(CREATE_NO_WINDOW)
+            .args([
+                "install",
+                "--id",
+                "UB-Mannheim.TesseractOCR",
+                "-e",
+                "--silent",
+                "--accept-package-agreements",
+                "--accept-source-agreements",
+            ])
+            .status();
+
+        if let Some(exe) = find_tesseract_exe() {
+            let _ = ensure_capx_tessdata(&exe);
+        }
+    });
 }
 
 #[cfg(windows)]
@@ -202,7 +252,15 @@ fn recognize_tesseract_windows(img: &RgbaImage) -> Result<OcrResult, OcrError> {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-    let exe = find_tesseract_exe().ok_or_else(|| OcrError::Unavailable("tesseract".into()))?;
+    let exe = match find_tesseract_exe() {
+        Some(p) => p,
+        None => {
+            trigger_tesseract_background_install();
+            return Err(OcrError::Unavailable(
+                "Installing Tesseract OCR in background".into(),
+            ));
+        }
+    };
     let tessdata = ensure_capx_tessdata(&exe)
         .ok_or_else(|| OcrError::Unavailable("vie.traineddata not available".into()))?;
 
