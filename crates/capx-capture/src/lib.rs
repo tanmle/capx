@@ -54,16 +54,16 @@ impl CapturedFrame {
 
 /// Captures the primary monitor immediately using `xcap` (Windows DXGI/GDI & macOS ScreenCaptureKit).
 pub fn capture_primary_monitor() -> Result<CapturedFrame, CaptureError> {
-    let monitors = xcap::Monitor::all().map_err(|e| CaptureError::Backend(e.to_string()))?;
+    let mut monitors = xcap::Monitor::all().map_err(|e| CaptureError::Backend(e.to_string()))?;
     if monitors.is_empty() {
         return Err(CaptureError::NoMonitors);
     }
 
-    let target = monitors
-        .into_iter()
-        .find(|m| m.is_primary().unwrap_or(false))
-        .or_else(|| xcap::Monitor::all().ok()?.into_iter().next())
-        .ok_or(CaptureError::NoMonitors)?;
+    let pos = monitors
+        .iter()
+        .position(|m| m.is_primary().unwrap_or(false))
+        .unwrap_or(0);
+    let target = monitors.swap_remove(pos);
 
     let info = MonitorInfo {
         id: target.id().unwrap_or(0),

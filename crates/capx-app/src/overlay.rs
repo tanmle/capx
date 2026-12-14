@@ -14,6 +14,12 @@ use capx_sync::{
 };
 use eframe::egui;
 
+#[derive(Debug, Clone)]
+pub enum OverlayOutcome {
+    Continue,
+    Close { toast: Option<String> },
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tool {
     Select,
@@ -270,11 +276,46 @@ impl CapxOverlayApp {
         }
     }
 
-    fn upload_to_myday(&mut self, scale: f32) {
+    pub fn reload_frame(&mut self, ctx: &egui::Context, frame: CapturedFrame, config: AppConfig) {
+        let size = [frame.image.width() as usize, frame.image.height() as usize];
+        let color_image = egui::ColorImage::from_rgba_unmultiplied(size, frame.image.as_raw());
+        if let Some(tex) = &mut self.texture {
+            tex.set(color_image, egui::TextureOptions::NEAREST);
+        } else {
+            self.texture = Some(ctx.load_texture(
+                "captured_screen",
+                color_image,
+                egui::TextureOptions::NEAREST,
+            ));
+        }
+        self.frame = frame;
+        self.config = config;
+        self.doc.clear();
+        self.selection = None;
+        self.selecting_anchor = None;
+        self.resizing_selection_handle = None;
+        self.drawing_start = None;
+        self.drawing_current = None;
+        self.freehand_points.clear();
+        self.selected_annotation_idx = None;
+        self.drag_last_pos = None;
+        self.resizing_ann_handle = None;
+        self.ann_before_edit = None;
+        self.show_project_popup = false;
+        self.show_style_popup = false;
+        self.show_token_popup = false;
+        self.pending_text_pos = None;
+        self.pending_text_buf.clear();
+        self.pending_text_edit_idx = None;
+        self.status_message = None;
+        self.close_at = None;
+    }
+
+    fn upload_to_myday(&mut self, scale: f32) -> Option<String> {
         let Some(token) = self.config.api_token.clone().filter(|t| !t.trim().is_empty()) else {
             self.show_token_popup = true;
             self.status_message = Some("Please enter your API token to upload".to_string());
-            return;
+            return None;
         };
         let sel = self.selection.unwrap_or_else(|| {
             Rect::new(
@@ -340,46 +381,43 @@ impl CapxOverlayApp {
                             if let Ok(mut cb) = Clipboard::new() {
                                 let _ = cb.set_text(updated.share_url.clone());
                             }
-                            self.status_message =
-                                Some(format!("✓ Updated link: {}", updated.share_url));
-                            self.close_at = Some(Instant::now() + Duration::from_millis(650));
+                            return Some(format!("✓ Updated link: {}", updated.share_url));
                         }
                         Err(e) => self.status_message = Some(format!("Update failed: {e}")),
                     }
-                    return;
+                    return None;
                 }
                 match save_local_capture(&self.config, &bytes, "webp", w, h, None) {
-                Ok(rec) => match MyDayClient::new(&self.config.server_url, token).and_then(|c| {
-                    c.upload_screenshot(
-                        &rec,
-                        &bytes,
-                        "image/webp",
-                        base_bytes_opt.as_deref(),
-                        anns_json_opt.as_deref(),
-                    )
-                }) {
-                    Ok(uploaded) => {
-                        let _ = update_capture_urls(
-                            &self.config.save_root,
-                            rec.id,
-                            &uploaded.id,
-                            &uploaded.share_url,
-                            &uploaded.raw_url,
-                        );
-                        if let Ok(mut cb) = Clipboard::new() {
-                            let _ = cb.set_text(uploaded.share_url.clone());
+                    Ok(rec) => match MyDayClient::new(&self.config.server_url, token).and_then(|c| {
+                        c.upload_screenshot(
+                            &rec,
+                            &bytes,
+                            "image/webp",
+                            base_bytes_opt.as_deref(),
+                            anns_json_opt.as_deref(),
+                        )
+                    }) {
+                        Ok(uploaded) => {
+                            let _ = update_capture_urls(
+                                &self.config.save_root,
+                                rec.id,
+                                &uploaded.id,
+                                &uploaded.share_url,
+                                &uploaded.raw_url,
+                            );
+                            if let Ok(mut cb) = Clipboard::new() {
+                                let _ = cb.set_text(uploaded.share_url.clone());
+                            }
+                            return Some(format!("✓ Uploaded & copied: {}", uploaded.share_url));
                         }
-                        self.status_message =
-                            Some(format!("✓ Uploaded & copied: {}", uploaded.share_url));
-                        self.close_at = Some(Instant::now() + Duration::from_millis(650));
-                    }
-                    Err(e) => self.status_message = Some(format!("Upload failed: {e}")),
-                },
-                Err(e) => self.status_message = Some(format!("Local save failed: {e}")),
+                        Err(e) => self.status_message = Some(format!("Upload failed: {e}")),
+                    },
+                    Err(e) => self.status_message = Some(format!("Local save failed: {e}")),
                 }
-            },
+            }
             Err(e) => self.status_message = Some(format!("Render failed: {e}")),
         }
+        None
     }
 
     fn build_preview_annotation(&self) -> Option<Annotation> {
@@ -615,7 +653,16 @@ fn glass_frame() -> egui::Frame {
 
 impl eframe::App for CapxOverlayApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if let OverlayOutcome::Close { .. } = self.render_overlay_ui(ctx) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+    }
+}
+
+impl CapxOverlayApp {
+    pub fn render_overlay_ui(&mut self, ctx: &egui::Context) -> OverlayOutcome {
         let scale = ctx.pixels_per_point();
+        let mut outcome = OverlayOutcome::Continue;
 
         if !self.shown {
             self.shown = true;
@@ -624,8 +671,7 @@ impl eframe::App for CapxOverlayApp {
 
         if let Some(deadline) = self.close_at {
             if Instant::now() >= deadline {
-                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                return;
+                return OverlayOutcome::Close { toast: None };
             }
             ctx.request_repaint_after(Duration::from_millis(40));
         }
@@ -635,8 +681,7 @@ impl eframe::App for CapxOverlayApp {
                 self.pending_text_pos = None;
                 self.pending_text_buf.clear();
             } else {
-                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                return;
+                return OverlayOutcome::Close { toast: None };
             }
         }
 
@@ -661,14 +706,17 @@ impl eframe::App for CapxOverlayApp {
                     || (i.modifiers.command && i.key_pressed(egui::Key::C))
             });
             if copy_triggered && self.copy_to_clipboard(scale) {
-                self.status_message = Some("✓ Copied image to clipboard!".to_string());
-                self.close_at = Some(Instant::now() + Duration::from_millis(500));
+                return OverlayOutcome::Close {
+                    toast: Some("✓ Copied image to clipboard!".to_string()),
+                };
             }
             if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::S)) {
                 self.save_local(scale);
             }
-            if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::U)) {
-                self.upload_to_myday(scale);
+            if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::U))
+                && let Some(msg) = self.upload_to_myday(scale)
+            {
+                return OverlayOutcome::Close { toast: Some(msg) };
             }
         }
 
@@ -1076,8 +1124,9 @@ impl eframe::App for CapxOverlayApp {
                             .clicked()
                             && self.copy_to_clipboard(scale)
                         {
-                            self.status_message = Some("✓ Copied image to clipboard!".to_string());
-                            self.close_at = Some(Instant::now() + Duration::from_millis(500));
+                            outcome = OverlayOutcome::Close {
+                                toast: Some("✓ Copied image to clipboard!".to_string()),
+                            };
                         }
                         if vec_icon_btn(ui, VecIcon::Save, false)
                             .on_hover_text("Save locally (Ctrl+S)")
@@ -1098,14 +1147,15 @@ impl eframe::App for CapxOverlayApp {
                             .add(upload_btn)
                             .on_hover_text("Upload to myday.io.vn (Ctrl+U)")
                             .clicked()
+                            && let Some(msg) = self.upload_to_myday(scale)
                         {
-                            self.upload_to_myday(scale);
+                            outcome = OverlayOutcome::Close { toast: Some(msg) };
                         }
                         if vec_icon_btn(ui, VecIcon::Close, false)
                             .on_hover_text("Close (Esc)")
                             .clicked()
                         {
-                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                            outcome = OverlayOutcome::Close { toast: None };
                         }
                     });
                 });
@@ -1430,6 +1480,8 @@ impl eframe::App for CapxOverlayApp {
                     });
                 });
         }
+
+        outcome
     }
 }
 

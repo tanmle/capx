@@ -1,76 +1,173 @@
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
+use capx_capture::capture_primary_monitor;
 use capx_sync::AppConfig;
+use eframe::egui;
 use global_hotkey::hotkey::{Code, HotKey, Modifiers};
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
-use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuId, MenuItem};
+use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
-use winit::application::ApplicationHandler;
-use winit::event::WindowEvent;
-use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
-use winit::window::WindowId;
+
+use crate::overlay::{CapxOverlayApp, OverlayOutcome};
 
 #[derive(Debug)]
-enum UserEvent {
-    Tray(TrayIconEvent),
-    Menu(MenuEvent),
-    HotKey(GlobalHotKeyEvent),
+enum TrayMsg {
+    Capture,
+    OpenFolder,
+    OpenSettings,
+    ToggleAutostart,
+    CheckUpdate,
+    Quit,
 }
 
-struct TrayApp {
+struct ResidentTrayApp {
     _tray: TrayIcon,
     _hotkey_mgr: GlobalHotKeyManager,
-    hotkey_id: u32,
-    prt_hotkey_id: u32,
-    capture_id: MenuId,
-    open_folder_id: MenuId,
-    settings_id: MenuId,
     autostart_item: CheckMenuItem,
-    update_id: MenuId,
-    quit_id: MenuId,
+    rx: mpsc::Receiver<TrayMsg>,
     save_root: PathBuf,
+
+    // Pre-warmed overlay state (0ms wgpu cold-start!)
+    overlay: Option<CapxOverlayApp>,
+    overlay_visible: bool,
+    overlay_bounds: ([f32; 2], [f32; 2]),
+
+    // Non-blocking floating desktop toast (shown AFTER overlay closes)
+    toast: Option<(String, Instant)>,
 }
 
-impl ApplicationHandler<UserEvent> for TrayApp {
-    fn resumed(&mut self, _event_loop: &ActiveEventLoop) {}
+impl ResidentTrayApp {
+    fn trigger_capture(&mut self, ctx: &egui::Context) {
+        let cfg = AppConfig::load_or_default(&AppConfig::default_config_path());
+        if let Ok(frame) = capture_primary_monitor() {
+            let scale = if frame.monitor.scale_factor > 0.0 {
+                frame.monitor.scale_factor
+            } else {
+                1.0
+            };
+            let logical_w = frame.image.width() as f32 / scale;
+            let logical_h = frame.image.height() as f32 / scale;
+            let pos_x = frame.monitor.x as f32 / scale;
+            let pos_y = frame.monitor.y as f32 / scale;
+            self.overlay_bounds = ([pos_x, pos_y], [logical_w, logical_h]);
 
-    fn window_event(&mut self, _event_loop: &ActiveEventLoop, _id: WindowId, _event: WindowEvent) {}
-
-    fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
-        match event {
-            UserEvent::Tray(TrayIconEvent::Click {
-                button: MouseButton::Left,
-                button_state: MouseButtonState::Up,
-                ..
-            }) => {
-                spawn_capture_process();
+            if let Some(ov) = &mut self.overlay {
+                ov.reload_frame(ctx, frame, cfg);
+            } else {
+                let mut ov = CapxOverlayApp::new(frame, cfg);
+                ov.ensure_texture(ctx);
+                self.overlay = Some(ov);
             }
-            UserEvent::Tray(_) => {}
-            UserEvent::Menu(m) => {
-                if m.id == self.capture_id {
-                    spawn_capture_process();
-                } else if m.id == self.open_folder_id {
-                    open_folder(&self.save_root);
-                } else if m.id == self.settings_id {
-                    spawn_subcommand("settings");
-                } else if m.id == self.autostart_item.id() {
+            self.overlay_visible = true;
+            ctx.request_repaint();
+        }
+    }
+}
+
+impl eframe::App for ResidentTrayApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        while let Ok(msg) = self.rx.try_recv() {
+            match msg {
+                TrayMsg::Capture => {
+                    if !self.overlay_visible {
+                        self.trigger_capture(ctx);
+                    }
+                }
+                TrayMsg::OpenFolder => open_folder(&self.save_root),
+                TrayMsg::OpenSettings => spawn_subcommand("settings"),
+                TrayMsg::ToggleAutostart => {
                     let target = self.autostart_item.is_checked();
                     if crate::autostart::set_enabled(target).is_err() {
                         self.autostart_item.set_checked(!target);
                     }
-                } else if m.id == self.update_id {
-                    spawn_subcommand("update");
-                } else if m.id == self.quit_id {
-                    event_loop.exit();
+                }
+                TrayMsg::CheckUpdate => spawn_subcommand("update"),
+                TrayMsg::Quit => {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    return;
                 }
             }
-            UserEvent::HotKey(h) => {
-                if h.state == HotKeyState::Pressed
-                    && (h.id == self.hotkey_id || h.id == self.prt_hotkey_id)
-                {
-                    spawn_capture_process();
+        }
+
+        // 1. Pre-warmed Overlay Viewport (instant show/hide)
+        if self.overlay_visible {
+            let overlay_id = egui::ViewportId::from_hash_of("capx_resident_overlay");
+            let (pos, size) = self.overlay_bounds;
+            let builder = egui::ViewportBuilder::default()
+                .with_position(pos)
+                .with_inner_size(size)
+                .with_decorations(false)
+                .with_transparent(true)
+                .with_always_on_top();
+
+            let mut close_outcome: Option<OverlayOutcome> = None;
+            ctx.show_viewport_immediate(overlay_id, builder, |ui_ctx, _class| {
+                if let Some(ov) = &mut self.overlay {
+                    let res = ov.render_overlay_ui(ui_ctx);
+                    if let OverlayOutcome::Close { .. } = res {
+                        close_outcome = Some(res);
+                    }
                 }
+            });
+
+            if let Some(OverlayOutcome::Close { toast }) = close_outcome {
+                self.overlay_visible = false;
+                ctx.send_viewport_cmd_to(overlay_id, egui::ViewportCommand::Visible(false));
+                if let Some(msg) = toast {
+                    self.toast = Some((msg, Instant::now() + Duration::from_millis(1600)));
+                }
+                ctx.request_repaint();
+            }
+        }
+
+        // 2. Non-blocking Floating Toast Viewport (stays 1.6s AFTER overlay vanishes)
+        if let Some((msg, deadline)) = self.toast.clone() {
+            if Instant::now() >= deadline {
+                self.toast = None;
+                let toast_id = egui::ViewportId::from_hash_of("capx_floating_toast");
+                ctx.send_viewport_cmd_to(toast_id, egui::ViewportCommand::Visible(false));
+            } else {
+                let toast_id = egui::ViewportId::from_hash_of("capx_floating_toast");
+                let toast_w = 340.0_f32;
+                let toast_h = 42.0_f32;
+                let mon_w = self.overlay_bounds.1[0].max(1280.0);
+                let tx = (mon_w - toast_w) * 0.5;
+                let builder = egui::ViewportBuilder::default()
+                    .with_position([tx, 22.0])
+                    .with_inner_size([toast_w, toast_h])
+                    .with_decorations(false)
+                    .with_transparent(true)
+                    .with_mouse_passthrough(true)
+                    .with_taskbar(false)
+                    .with_always_on_top();
+
+                ctx.show_viewport_immediate(toast_id, builder, |ui_ctx, _class| {
+                    egui::CentralPanel::default()
+                        .frame(
+                            egui::Frame::NONE
+                                .fill(egui::Color32::from_rgba_unmultiplied(15, 23, 42, 242))
+                                .stroke(egui::Stroke::new(
+                                    1.0_f32,
+                                    egui::Color32::from_rgb(34, 197, 94),
+                                ))
+                                .corner_radius(12.0)
+                                .inner_margin(egui::Margin::symmetric(14, 10)),
+                        )
+                        .show(ui_ctx, |ui| {
+                            ui.centered_and_justified(|ui| {
+                                ui.label(
+                                    egui::RichText::new(&msg)
+                                        .strong()
+                                        .size(13.0)
+                                        .color(egui::Color32::from_rgb(134, 239, 172)),
+                                );
+                            });
+                        });
+                });
+                ctx.request_repaint_after(Duration::from_millis(50));
             }
         }
     }
@@ -79,8 +176,6 @@ impl ApplicationHandler<UserEvent> for TrayApp {
 pub fn run_tray_daemon() -> anyhow::Result<()> {
     let _ = crate::register_url_protocol();
     let cfg = AppConfig::load_or_default(&AppConfig::default_config_path());
-    let event_loop = EventLoop::<UserEvent>::with_user_event().build()?;
-    event_loop.set_control_flow(ControlFlow::Wait);
 
     let menu = Menu::new();
     let capture_item = MenuItem::new("Capture Now (Alt+Shift+A / PrtSc)", true, None);
@@ -121,39 +216,100 @@ pub fn run_tray_daemon() -> anyhow::Result<()> {
     let prt_hotkey = HotKey::new(None, Code::PrintScreen);
     let _ = hotkey_mgr.register(prt_hotkey);
 
-    let proxy = event_loop.create_proxy();
-    TrayIconEvent::set_event_handler(Some(move |ev| {
-        let _ = proxy.send_event(UserEvent::Tray(ev));
-    }));
-    let proxy2 = event_loop.create_proxy();
-    MenuEvent::set_event_handler(Some(move |ev| {
-        let _ = proxy2.send_event(UserEvent::Menu(ev));
-    }));
-    let proxy3 = event_loop.create_proxy();
-    GlobalHotKeyEvent::set_event_handler(Some(move |ev| {
-        let _ = proxy3.send_event(UserEvent::HotKey(ev));
-    }));
+    let (tx, rx) = mpsc::channel::<TrayMsg>();
 
-    let mut app = TrayApp {
-        _tray: tray,
-        _hotkey_mgr: hotkey_mgr,
-        hotkey_id: hotkey.id(),
-        prt_hotkey_id: prt_hotkey.id(),
-        capture_id: capture_item.id().clone(),
-        open_folder_id: open_folder_item.id().clone(),
-        settings_id: settings_item.id().clone(),
-        autostart_item,
-        update_id: update_item.id().clone(),
-        quit_id: quit_item.id().clone(),
-        save_root: cfg.save_root,
+    let (icon_rgba, icon_size) = build_app_icon_rgba();
+    let options = eframe::NativeOptions {
+        renderer: eframe::Renderer::Wgpu,
+        viewport: egui::ViewportBuilder::default()
+            .with_position([-32000.0, -32000.0])
+            .with_inner_size([1.0, 1.0])
+            .with_decorations(false)
+            .with_transparent(true)
+            .with_taskbar(false)
+            .with_icon(egui::IconData {
+                rgba: icon_rgba,
+                width: icon_size,
+                height: icon_size,
+            }),
+        ..Default::default()
     };
 
-    event_loop.run_app(&mut app)?;
-    Ok(())
-}
+    let capture_id = capture_item.id().clone();
+    let open_folder_id = open_folder_item.id().clone();
+    let settings_id = settings_item.id().clone();
+    let autostart_id = autostart_item.id().clone();
+    let update_id = update_item.id().clone();
+    let quit_id = quit_item.id().clone();
+    let hotkey_id = hotkey.id();
+    let prt_id = prt_hotkey.id();
+    let save_root = cfg.save_root;
 
-fn spawn_capture_process() {
-    spawn_subcommand("capture");
+    eframe::run_native(
+        "CapX Daemon",
+        options,
+        Box::new(move |cc| {
+            let ctx1 = cc.egui_ctx.clone();
+            let tx1 = tx.clone();
+            TrayIconEvent::set_event_handler(Some(move |ev| {
+                if let TrayIconEvent::Click {
+                    button: MouseButton::Left,
+                    button_state: MouseButtonState::Up,
+                    ..
+                } = ev
+                {
+                    let _ = tx1.send(TrayMsg::Capture);
+                    ctx1.request_repaint();
+                }
+            }));
+
+            let ctx2 = cc.egui_ctx.clone();
+            let tx2 = tx.clone();
+            MenuEvent::set_event_handler(Some(move |ev: MenuEvent| {
+                let msg = if ev.id == capture_id {
+                    Some(TrayMsg::Capture)
+                } else if ev.id == open_folder_id {
+                    Some(TrayMsg::OpenFolder)
+                } else if ev.id == settings_id {
+                    Some(TrayMsg::OpenSettings)
+                } else if ev.id == autostart_id {
+                    Some(TrayMsg::ToggleAutostart)
+                } else if ev.id == update_id {
+                    Some(TrayMsg::CheckUpdate)
+                } else if ev.id == quit_id {
+                    Some(TrayMsg::Quit)
+                } else {
+                    None
+                };
+                if let Some(m) = msg {
+                    let _ = tx2.send(m);
+                    ctx2.request_repaint();
+                }
+            }));
+
+            let ctx3 = cc.egui_ctx.clone();
+            let tx3 = tx.clone();
+            GlobalHotKeyEvent::set_event_handler(Some(move |ev: GlobalHotKeyEvent| {
+                if ev.state == HotKeyState::Pressed && (ev.id == hotkey_id || ev.id == prt_id) {
+                    let _ = tx3.send(TrayMsg::Capture);
+                    ctx3.request_repaint();
+                }
+            }));
+
+            Ok(Box::new(ResidentTrayApp {
+                _tray: tray,
+                _hotkey_mgr: hotkey_mgr,
+                autostart_item,
+                rx,
+                save_root,
+                overlay: None,
+                overlay_visible: false,
+                overlay_bounds: ([0.0, 0.0], [1920.0, 1080.0]),
+                toast: None,
+            }))
+        }),
+    )
+    .map_err(|e| anyhow::anyhow!("tray daemon error: {e}"))
 }
 
 fn spawn_subcommand(arg: &str) {
