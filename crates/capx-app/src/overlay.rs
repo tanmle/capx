@@ -1159,10 +1159,8 @@ impl CapxOverlayApp {
                             (Tool::Arrow, VecIcon::Arrow, "Arrow"),
                             (Tool::Rect, VecIcon::Rect, "Rect"),
                             (Tool::Ellipse, VecIcon::Circle, "Circle"),
-                            (Tool::Freehand, VecIcon::Pen, "Pen"),
                             (Tool::Highlight, VecIcon::Highlight, "Highlight"),
-                            (Tool::Blur, VecIcon::Blur, "Blur"),
-                            (Tool::Pixelate, VecIcon::Mosaic, "Mosaic"),
+                            (Tool::Pixelate, VecIcon::Mosaic, "Redact / Pixelate"),
                             (Tool::StepCounter, VecIcon::Step, "Step (1, 2, 3)"),
                             (Tool::Text, VecIcon::Text, "Text"),
                         ] {
@@ -1230,7 +1228,7 @@ impl CapxOverlayApp {
                 });
 
             // 6b. Compact Horizontal Bottom Action Bar (right-aligned to sel.right())
-            let h_w = 540.0_f32.min(screen_size.x - 16.0);
+            let h_w = 430.0_f32.min(screen_size.x - 16.0);
             let h_h = 36.0_f32;
             let h_x = (sel.right() - h_w).clamp(6.0, (screen_size.x - h_w - 6.0).max(6.0));
             let h_y = if sel.bottom() + h_h + 10.0 <= screen_size.y {
@@ -1263,9 +1261,15 @@ impl CapxOverlayApp {
                             self.beautify.enabled = !self.beautify.enabled;
                         }
 
-                        let proj_label = self.config.registry.active().name.clone();
+                        let proj_name = &self.config.registry.active().name;
+                        let proj_label = match self.expires_in_hours {
+                            None => proj_name.clone(),
+                            Some(1) => format!("{proj_name} · 1h"),
+                            Some(24) => format!("{proj_name} · 24h"),
+                            _ => format!("{proj_name} · 7d"),
+                        };
                         let proj_resp = dark_pill_btn(ui, &proj_label, self.show_project_popup)
-                            .on_hover_text("Switch or create project");
+                            .on_hover_text("Switch project or set link expiry");
                         if proj_resp.clicked() {
                             self.show_project_popup = !self.show_project_popup;
                             if self.show_project_popup {
@@ -1285,19 +1289,13 @@ impl CapxOverlayApp {
                         }
 
                         if vec_icon_btn(ui, VecIcon::Copy, false)
-                            .on_hover_text("Copy to clipboard (Ctrl+C)")
+                            .on_hover_text("Copy to clipboard (Ctrl+C) · Save (Ctrl+S)")
                             .clicked()
                             && self.copy_to_clipboard(scale)
                         {
                             outcome = OverlayOutcome::Close {
                                 toast: Some("Copied to clipboard".to_string()),
                             };
-                        }
-                        if vec_icon_btn(ui, VecIcon::Save, false)
-                            .on_hover_text("Save locally (Ctrl+S)")
-                            .clicked()
-                        {
-                            self.save_local(scale);
                         }
                         if dark_pill_btn(ui, "OCR", false)
                             .on_hover_text("Extract & copy text offline (O)")
@@ -1318,23 +1316,6 @@ impl CapxOverlayApp {
                             && let Ok(img) = self.render_selected_region(scale)
                         {
                             outcome = OverlayOutcome::Pin { image: img };
-                        }
-                        let exp_lbl = match self.expires_in_hours {
-                            None => "∞",
-                            Some(1) => "1h",
-                            Some(24) => "24h",
-                            _ => "7d",
-                        };
-                        if dark_pill_btn(ui, exp_lbl, self.expires_in_hours.is_some())
-                            .on_hover_text("Link expiration (Never / 1h / 24h / 7d)")
-                            .clicked()
-                        {
-                            self.expires_in_hours = match self.expires_in_hours {
-                                None => Some(1),
-                                Some(1) => Some(24),
-                                Some(24) => Some(168),
-                                _ => None,
-                            };
                         }
                         let upload_btn = egui::Button::new(
                             egui::RichText::new("Upload")
@@ -1451,6 +1432,27 @@ impl CapxOverlayApp {
                     ui.add_space(4.0);
                     ui.separator();
                     ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new("Link Expiry:")
+                                .size(11.5)
+                                .color(egui::Color32::from_rgb(148, 163, 184)),
+                        );
+                        for (val, lbl) in [
+                            (None, "Never"),
+                            (Some(1_u32), "1h"),
+                            (Some(24_u32), "24h"),
+                            (Some(168_u32), "7d"),
+                        ] {
+                            let active = self.expires_in_hours == val;
+                            if dark_pill_btn(ui, lbl, active).clicked() {
+                                self.expires_in_hours = val;
+                            }
+                        }
+                    });
+                    ui.add_space(4.0);
+                    ui.separator();
+                    ui.add_space(4.0);
 
                     let projects: Vec<(String, String, bool)> = self
                         .config
@@ -1518,6 +1520,27 @@ impl CapxOverlayApp {
                         }
                     });
 
+                    ui.add_space(4.0);
+                    ui.separator();
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new("Link Expiry:")
+                                .size(11.5)
+                                .color(egui::Color32::from_rgb(148, 163, 184)),
+                        );
+                        for (val, lbl) in [
+                            (None, "Never"),
+                            (Some(1_u32), "1h"),
+                            (Some(24_u32), "24h"),
+                            (Some(168_u32), "7d"),
+                        ] {
+                            let active = self.expires_in_hours == val;
+                            if dark_pill_btn(ui, lbl, active).clicked() {
+                                self.expires_in_hours = val;
+                            }
+                        }
+                    });
                     ui.add_space(4.0);
                     ui.separator();
                     ui.add_space(4.0);
