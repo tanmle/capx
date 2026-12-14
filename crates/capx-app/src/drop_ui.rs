@@ -346,7 +346,7 @@ impl DropPaletteState {
         self.status = None;
     }
 
-    fn pull_item(&mut self, ctx: &egui::Context, item: DropItem, open_link: bool) {
+    fn pull_item(&mut self, ctx: &egui::Context, item: DropItem, open_link: bool, copy_only: bool) {
         self.loading = true;
         self.status = Some("Fetching...".to_string());
         let (tx, rx) = mpsc::channel();
@@ -387,6 +387,39 @@ impl DropPaletteState {
             };
             match client.download_drop_file(&item.id, item.burn_after_read) {
                 Ok(bytes) => {
+                    if copy_only && is_image_drop(&item) {
+                        match image::load_from_memory(&bytes) {
+                            Ok(dyn_img) => {
+                                let rgba = dyn_img.to_rgba8();
+                                match Clipboard::new().and_then(|mut cb| {
+                                    cb.set_image(ImageData {
+                                        width: rgba.width() as usize,
+                                        height: rgba.height() as usize,
+                                        bytes: std::borrow::Cow::Owned(rgba.into_raw()),
+                                    })
+                                }) {
+                                    Ok(_) => {
+                                        let _ = tx.send(PaletteBgMsg::ActionDone(Ok(
+                                            "Copied image to clipboard".to_string(),
+                                        )));
+                                    }
+                                    Err(e) => {
+                                        let _ = tx.send(PaletteBgMsg::ActionDone(Err(format!(
+                                            "Clipboard failed: {e}"
+                                        ))));
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                let _ = tx.send(PaletteBgMsg::ActionDone(Err(format!(
+                                    "Decode failed: {e}"
+                                ))));
+                            }
+                        }
+                        ctx_bg.request_repaint();
+                        return;
+                    }
+
                     let dl_dir = dirs_downloads().unwrap_or_else(|| save_root.join("drops"));
                     let _ = std::fs::create_dir_all(&dl_dir);
                     let fname = item
@@ -536,7 +569,7 @@ impl DropPaletteState {
         }
 
         let mut outcome = PaletteOutcome::Continue;
-        let mut trigger_pull: Option<(DropItem, bool)> = None;
+        let mut trigger_pull: Option<(DropItem, bool, bool)> = None;
         let mut trigger_delete: Option<String> = None;
         let mut trigger_refresh = false;
         let mut trigger_drop_clip = false;
@@ -591,7 +624,9 @@ impl DropPaletteState {
                 }
                 if ui_ctx.input(|i| i.key_pressed(egui::Key::Enter)) {
                     let open_link = ui_ctx.input(|i| i.modifiers.ctrl || i.modifiers.command);
-                    trigger_pull = Some((filtered[self.selected].clone(), open_link));
+                    let sel_item = filtered[self.selected].clone();
+                    let copy_only = is_image_drop(&sel_item);
+                    trigger_pull = Some((sel_item, open_link, copy_only));
                 }
             }
 
@@ -737,8 +772,19 @@ impl DropPaletteState {
                                                         if ui.button("Del").clicked() {
                                                             trigger_delete = Some(item.id.clone());
                                                         }
-                                                        if ui.button("Use").clicked() {
-                                                            trigger_pull = Some((item.clone(), false));
+                                                        if is_image_drop(item) {
+                                                            if ui.button("Save").clicked() {
+                                                                trigger_pull = Some((item.clone(), false, false));
+                                                            }
+                                                            if ui.button("Copy").clicked() {
+                                                                trigger_pull = Some((item.clone(), false, true));
+                                                            }
+                                                        } else if item.kind == "file" {
+                                                            if ui.button("Save").clicked() {
+                                                                trigger_pull = Some((item.clone(), false, false));
+                                                            }
+                                                        } else if ui.button("Copy").clicked() {
+                                                            trigger_pull = Some((item.clone(), false, true));
                                                         }
                                                     },
                                                 );
@@ -846,8 +892,8 @@ impl DropPaletteState {
         if trigger_refresh {
             self.refresh();
         }
-        if let Some((item, open_link)) = trigger_pull {
-            self.pull_item(ctx, item, open_link);
+        if let Some((item, open_link, copy_only)) = trigger_pull {
+            self.pull_item(ctx, item, open_link, copy_only);
         }
         if let Some(del_id) = trigger_delete {
             self.items.retain(|i| i.id != del_id);
