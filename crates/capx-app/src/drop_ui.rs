@@ -242,6 +242,7 @@ pub enum PaletteOutcome {
 enum PaletteBgMsg {
     Loaded(Result<Vec<DropItem>, String>),
     ActionDone(Result<String, String>),
+    FileDropped(Result<DropItem, String>),
 }
 
 pub struct DropPaletteState {
@@ -376,6 +377,15 @@ impl DropPaletteState {
                 PaletteBgMsg::ActionDone(Err(e)) => {
                     self.status = Some(e);
                 }
+                PaletteBgMsg::FileDropped(Ok(item)) => {
+                    let fname = item.file_name.clone().unwrap_or_else(|| "file".to_string());
+                    self.items.insert(0, item);
+                    self.selected = 0;
+                    self.status = Some(format!("Dropped {fname}"));
+                }
+                PaletteBgMsg::FileDropped(Err(e)) => {
+                    self.status = Some(e);
+                }
             }
         }
 
@@ -404,11 +414,20 @@ impl DropPaletteState {
         let mut trigger_delete: Option<String> = None;
         let mut trigger_refresh = false;
         let mut trigger_drop_clip = false;
+        let mut dropped_paths: Vec<PathBuf> = Vec::new();
+        let mut is_hovering_file = false;
 
         ctx.show_viewport_immediate(palette_id, builder, |ui_ctx, _class| {
             if ui_ctx.input(|i| i.key_pressed(egui::Key::Escape) || i.viewport().close_requested())
             {
                 outcome = PaletteOutcome::Close { toast: None };
+            }
+            is_hovering_file = ui_ctx.input(|i| !i.raw.hovered_files.is_empty());
+            let dropped = ui_ctx.input(|i| i.raw.dropped_files.clone());
+            for f in dropped {
+                if let Some(p) = f.path {
+                    dropped_paths.push(p);
+                }
             }
 
             let q_lower = self.query.trim().to_lowercase();
@@ -498,7 +517,7 @@ impl DropPaletteState {
 
                     ui.add_space(8.0);
                     let search = egui::TextEdit::singleline(&mut self.query)
-                        .hint_text("Type to filter drops... (Up/Down, Enter to copy, Esc to close)")
+                        .hint_text("Type to filter drops, or drag & drop files here...")
                         .desired_width(f32::INFINITY)
                         .margin(egui::Margin::symmetric(10, 8));
                     let search_resp = ui.add(search);
@@ -613,8 +632,60 @@ impl DropPaletteState {
                                 .color(egui::Color32::from_rgb(199, 210, 254)),
                         );
                     }
+
+                    if is_hovering_file {
+                        let full = ui.max_rect();
+                        ui.painter().rect_filled(
+                            full,
+                            12.0,
+                            egui::Color32::from_rgba_unmultiplied(16, 185, 129, 42),
+                        );
+                        ui.painter().rect_stroke(
+                            full.shrink(2.0),
+                            12.0,
+                            egui::Stroke::new(2.0_f32, egui::Color32::from_rgb(52, 211, 153)),
+                            egui::StrokeKind::Inside,
+                        );
+                        ui.painter().text(
+                            full.center(),
+                            egui::Align2::CENTER_CENTER,
+                            "Release to drop file to MyDay",
+                            egui::FontId::proportional(16.0),
+                            egui::Color32::WHITE,
+                        );
+                    }
                 });
         });
+
+        if let Some(path) = dropped_paths.into_iter().next() {
+            self.loading = true;
+            let fname = path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("file.bin")
+                .to_string();
+            self.status = Some(format!("Uploading {fname}..."));
+            let (tx, rx) = mpsc::channel();
+            self.rx = Some(rx);
+            std::thread::spawn(move || {
+                let res = (|| -> Result<DropItem, String> {
+                    let bytes = std::fs::read(&path).map_err(|e| format!("Read failed: {e}"))?;
+                    let client = make_client()?;
+                    let device = current_device_name();
+                    client
+                        .create_file_drop(
+                            &device,
+                            &fname,
+                            "application/octet-stream",
+                            &bytes,
+                            false,
+                            Some(24),
+                        )
+                        .map_err(|e| format!("Upload failed: {e}"))
+                })();
+                let _ = tx.send(PaletteBgMsg::FileDropped(res));
+            });
+        }
 
         if trigger_drop_clip {
             drop_clipboard_in_background(tx_main.clone(), ctx.clone());
