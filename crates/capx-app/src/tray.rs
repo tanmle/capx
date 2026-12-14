@@ -590,6 +590,7 @@ pub fn run_tray_daemon() -> anyhow::Result<()> {
         "CapX Daemon",
         options,
         Box::new(move |cc| {
+            install_unicode_font(&cc.egui_ctx);
             let ctx1 = cc.egui_ctx.clone();
             let tx1 = tx.clone();
             TrayIconEvent::set_event_handler(Some(move |ev| {
@@ -714,6 +715,45 @@ fn open_folder(path: &std::path::Path) {
 fn build_tray_icon() -> anyhow::Result<Icon> {
     let (rgba, size) = build_app_icon_rgba();
     Ok(Icon::from_rgba(rgba, size, size)?)
+}
+
+fn install_unicode_font(ctx: &egui::Context) {
+    #[cfg(windows)]
+    let candidates = [
+        r"C:\Windows\Fonts\segoeui.ttf",
+        r"C:\Windows\Fonts\tahoma.ttf",
+        r"C:\Windows\Fonts\arial.ttf",
+    ];
+    #[cfg(target_os = "macos")]
+    let candidates = [
+        "/System/Library/Fonts/SFNS.ttf",
+        "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
+        "/Library/Fonts/Arial.ttf",
+    ];
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let candidates = ["/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"];
+
+    for path in candidates {
+        if let Ok(bytes) = std::fs::read(path) {
+            let mut fonts = egui::FontDefinitions::default();
+            fonts.font_data.insert(
+                "system_unicode".to_owned(),
+                std::sync::Arc::new(egui::FontData::from_owned(bytes)),
+            );
+            fonts
+                .families
+                .entry(egui::FontFamily::Proportional)
+                .or_default()
+                .insert(0, "system_unicode".to_owned());
+            fonts
+                .families
+                .entry(egui::FontFamily::Monospace)
+                .or_default()
+                .push("system_unicode".to_owned());
+            ctx.set_fonts(fonts);
+            break;
+        }
+    }
 }
 
 pub fn build_app_icon_rgba() -> (Vec<u8>, u32) {

@@ -602,7 +602,10 @@ impl DropPaletteState {
                         .inner_margin(egui::Margin::same(14)),
                 )
                 .show(ui_ctx, |ui| {
+                    let inner_w = w - 28.0;
+                    ui.set_max_width(inner_w);
                     ui.horizontal(|ui| {
+                        ui.set_width(inner_w);
                         let (_, drag) = ui.allocate_exact_size(
                             egui::vec2(10.0, 22.0),
                             egui::Sense::click_and_drag(),
@@ -639,7 +642,7 @@ impl DropPaletteState {
                     ui.add_space(8.0);
                     let search = egui::TextEdit::singleline(&mut self.query)
                         .hint_text("Type to filter drops, or drag & drop files here...")
-                        .desired_width(f32::INFINITY)
+                        .desired_width(inner_w - 4.0)
                         .margin(egui::Margin::symmetric(10, 8));
                     let search_resp = ui.add(search);
                     if self.focus_search {
@@ -686,6 +689,7 @@ impl DropPaletteState {
                                         .corner_radius(10.0)
                                         .inner_margin(egui::Margin::symmetric(10, 8))
                                         .show(ui, |ui| {
+                                            ui.set_width(inner_w - 28.0);
                                             ui.horizontal(|ui| {
                                                 let (k_col, k_lbl) = if is_image_drop(item) {
                                                     (egui::Color32::from_rgb(52, 211, 153), "IMG")
