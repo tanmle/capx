@@ -160,7 +160,7 @@ pub fn drop_clipboard_in_background(tx: mpsc::Sender<TrayMsg>, ctx: egui::Contex
                     mime_from_filename(&file_name),
                     &bytes,
                     false,
-                    Some(24),
+                    None,
                 ) {
                     Ok(_) => {
                         let _ = tx.send(TrayMsg::Toast(format!("Dropped file: {file_name}")));
@@ -200,7 +200,7 @@ pub fn drop_clipboard_in_background(tx: mpsc::Sender<TrayMsg>, ctx: egui::Contex
                         mime_from_filename(fname),
                         &bytes,
                         false,
-                        Some(24),
+                        None,
                     ) {
                         Ok(_) => {
                             let _ = tx.send(TrayMsg::Toast(format!("Dropped file: {fname}")));
@@ -213,7 +213,7 @@ pub fn drop_clipboard_in_background(tx: mpsc::Sender<TrayMsg>, ctx: egui::Contex
                     return;
                 }
 
-                match client.create_text_drop(&device, trimmed, false, Some(24)) {
+                match client.create_text_drop(&device, trimmed, false, None) {
                     Ok(item) => {
                         let lbl = if item.kind == "link" { "link" } else { "text" };
                         let _ = tx.send(TrayMsg::Toast(format!("Dropped {lbl} to MyDay")));
@@ -245,7 +245,7 @@ pub fn drop_clipboard_in_background(tx: mpsc::Sender<TrayMsg>, ctx: egui::Contex
                     "image/png",
                     &png_bytes,
                     false,
-                    Some(24),
+                    None,
                 ) {
                     Ok(_) => {
                         let _ = tx.send(TrayMsg::Toast("Dropped image to MyDay".to_string()));
@@ -793,7 +793,7 @@ impl DropPaletteState {
                             mime_from_filename(&fname),
                             &bytes,
                             false,
-                            Some(24),
+                            None,
                         )
                         .map_err(|e| format!("Upload failed: {e}"))
                 })();
