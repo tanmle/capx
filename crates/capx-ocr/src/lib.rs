@@ -30,6 +30,11 @@ pub fn recognize_rgba(img: &RgbaImage) -> Result<OcrResult, OcrError> {
 
     #[cfg(windows)]
     {
+        if let Ok(res) = recognize_tesseract_windows(img) {
+            if !res.full_text.trim().is_empty() || !res.words.is_empty() {
+                return Ok(res);
+            }
+        }
         recognize_windows(img)
     }
 
@@ -119,6 +124,171 @@ pub fn is_sensitive_token(raw: &str) -> bool {
     }
 
     false
+}
+
+#[cfg(windows)]
+fn find_tesseract_exe() -> Option<std::path::PathBuf> {
+    let candidates = [
+        std::path::PathBuf::from(r"C:\Program Files\Tesseract-OCR\tesseract.exe"),
+        std::path::PathBuf::from(r"C:\Program Files (x86)\Tesseract-OCR\tesseract.exe"),
+    ];
+    for p in candidates {
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
+        let p = std::path::PathBuf::from(local_app)
+            .join("Programs")
+            .join("Tesseract-OCR")
+            .join("tesseract.exe");
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    Some(std::path::PathBuf::from("tesseract"))
+}
+
+#[cfg(windows)]
+fn ensure_capx_tessdata(tesseract_exe: &std::path::Path) -> Option<std::path::PathBuf> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let system_tessdata = tesseract_exe.parent().map(|p| p.join("tessdata"));
+    if let Some(dir) = &system_tessdata {
+        if dir.join("vie.traineddata").is_file() && dir.join("eng.traineddata").is_file() {
+            return Some(dir.clone());
+        }
+    }
+
+    let local_app = std::env::var("LOCALAPPDATA").ok()?;
+    let capx_tessdata = std::path::PathBuf::from(local_app)
+        .join("capx")
+        .join("tessdata");
+    let _ = std::fs::create_dir_all(&capx_tessdata);
+
+    for lang in ["vie", "eng"] {
+        let target = capx_tessdata.join(format!("{lang}.traineddata"));
+        if target.is_file() {
+            continue;
+        }
+        if let Some(sys_file) = system_tessdata
+            .as_ref()
+            .map(|d| d.join(format!("{lang}.traineddata")))
+            .filter(|p| p.is_file())
+        {
+            if std::fs::copy(&sys_file, &target).is_ok() {
+                continue;
+            }
+        }
+        let url = format!("https://github.com/tesseract-ocr/tessdata_best/raw/main/{lang}.traineddata");
+        let _ = std::process::Command::new("curl.exe")
+            .creation_flags(CREATE_NO_WINDOW)
+            .args(["-fsSL", "-L", "-o"])
+            .arg(&target)
+            .arg(&url)
+            .status();
+    }
+
+    if capx_tessdata.join("vie.traineddata").is_file() {
+        Some(capx_tessdata)
+    } else {
+        None
+    }
+}
+
+#[cfg(windows)]
+fn recognize_tesseract_windows(img: &RgbaImage) -> Result<OcrResult, OcrError> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let exe = find_tesseract_exe().ok_or_else(|| OcrError::Unavailable("tesseract".into()))?;
+    let tessdata = ensure_capx_tessdata(&exe)
+        .ok_or_else(|| OcrError::Unavailable("vie.traineddata not available".into()))?;
+
+    let (prepared, scale) = preprocess_for_ocr(img);
+    let tmp = std::env::temp_dir().join(format!("capx_tess_{}.png", std::process::id()));
+    prepared
+        .save(&tmp)
+        .map_err(|e| OcrError::Failed(e.to_string()))?;
+
+    let lang = if tessdata.join("eng.traineddata").is_file() {
+        "vie+eng"
+    } else {
+        "vie"
+    };
+
+    let out = std::process::Command::new(&exe)
+        .creation_flags(CREATE_NO_WINDOW)
+        .arg(&tmp)
+        .arg("stdout")
+        .arg("--tessdata-dir")
+        .arg(&tessdata)
+        .arg("-l")
+        .arg(lang)
+        .arg("--psm")
+        .arg("6")
+        .arg("tsv")
+        .output()
+        .map_err(|e| OcrError::Failed(e.to_string()))?;
+
+    let _ = std::fs::remove_file(&tmp);
+
+    if !out.status.success() {
+        return Err(OcrError::Failed(
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        ));
+    }
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    Ok(parse_tesseract_tsv(&stdout, scale))
+}
+
+fn parse_tesseract_tsv(tsv: &str, scale: f32) -> OcrResult {
+    let mut words = Vec::new();
+    let mut lines_out: Vec<String> = Vec::new();
+    let mut current_key: Option<(String, String, String)> = None;
+    let mut current_line: Vec<String> = Vec::new();
+
+    for (idx, row) in tsv.lines().enumerate() {
+        if idx == 0 && row.starts_with("level\t") {
+            continue;
+        }
+        let cols: Vec<&str> = row.split('\t').collect();
+        if cols.len() < 12 {
+            continue;
+        }
+        let text = cols[11].trim();
+        if text.is_empty() {
+            continue;
+        }
+        let key = (cols[2].to_string(), cols[3].to_string(), cols[4].to_string());
+        if current_key.as_ref() != Some(&key) {
+            if !current_line.is_empty() {
+                lines_out.push(current_line.join(" "));
+                current_line.clear();
+            }
+            current_key = Some(key);
+        }
+        current_line.push(text.to_string());
+
+        let left = cols[6].parse::<f32>().unwrap_or(0.0) / scale;
+        let top = cols[7].parse::<f32>().unwrap_or(0.0) / scale;
+        let width = cols[8].parse::<f32>().unwrap_or(0.0) / scale;
+        let height = cols[9].parse::<f32>().unwrap_or(0.0) / scale;
+        words.push(OcrWord {
+            text: text.to_string(),
+            rect: Rect::new(left, top, width, height),
+        });
+    }
+    if !current_line.is_empty() {
+        lines_out.push(current_line.join(" "));
+    }
+
+    OcrResult {
+        full_text: lines_out.join("\n"),
+        words,
+    }
 }
 
 #[cfg(windows)]
@@ -347,5 +517,18 @@ mod tests {
 
         let boxes = detect_pii_boxes(&words);
         assert_eq!(boxes.len(), 4);
+    }
+
+    #[test]
+    fn parse_tesseract_tsv_builds_lines_and_word_boxes() {
+        let sample = "level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext\n\
+5\t1\t1\t1\t1\t1\t20\t40\t60\t24\t95\tXin\n\
+5\t1\t1\t1\t1\t2\t90\t40\t80\t24\t96\tchào\n\
+5\t1\t1\t1\t2\t1\t20\t80\t100\t24\t94\tCapX\n";
+        let res = parse_tesseract_tsv(sample, 2.0);
+        assert_eq!(res.full_text, "Xin chào\nCapX");
+        assert_eq!(res.words.len(), 3);
+        assert_eq!(res.words[1].rect.x, 45.0);
+        assert_eq!(res.words[1].rect.y, 20.0);
     }
 }
