@@ -228,7 +228,8 @@ fn recognize_tesseract_windows(img: &RgbaImage) -> Result<OcrResult, OcrError> {
         .arg(lang)
         .arg("--psm")
         .arg("6")
-        .arg("tsv")
+        .arg("-c")
+        .arg("tessedit_create_tsv=1")
         .output()
         .map_err(|e| OcrError::Failed(e.to_string()))?;
 
