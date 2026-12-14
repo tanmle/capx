@@ -101,6 +101,7 @@ impl eframe::App for ResidentTrayApp {
                 .with_inner_size(size)
                 .with_decorations(false)
                 .with_transparent(true)
+                .with_visible(false)
                 .with_always_on_top();
 
             let mut close_outcome: Option<OverlayOutcome> = None;

@@ -308,6 +308,7 @@ impl CapxOverlayApp {
         self.pending_text_buf.clear();
         self.pending_text_edit_idx = None;
         self.status_message = None;
+        self.shown = false;
         self.close_at = None;
     }
 
