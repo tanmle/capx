@@ -1,3 +1,4 @@
+use std::collections::{HashMap, HashSet};
 use std::io::Cursor;
 use std::path::PathBuf;
 use std::sync::mpsc;
@@ -9,6 +10,35 @@ use eframe::egui;
 use image::{ImageFormat, RgbaImage};
 
 use crate::tray::TrayMsg;
+
+fn mime_from_filename(name: &str) -> &'static str {
+    let ext = name.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+    match ext.as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        "gif" => "image/gif",
+        "bmp" => "image/bmp",
+        "mp4" => "video/mp4",
+        "pdf" => "application/pdf",
+        _ => "application/octet-stream",
+    }
+}
+
+fn is_image_drop(item: &DropItem) -> bool {
+    if item.kind == "image" {
+        return true;
+    }
+    if let Some(m) = &item.mime_type
+        && m.starts_with("image/")
+    {
+        return true;
+    }
+    if let Some(name) = &item.file_name {
+        return mime_from_filename(name).starts_with("image/");
+    }
+    false
+}
 
 pub fn current_device_name() -> String {
     #[cfg(windows)]
@@ -127,7 +157,7 @@ pub fn drop_clipboard_in_background(tx: mpsc::Sender<TrayMsg>, ctx: egui::Contex
                 match client.create_file_drop(
                     &device,
                     &file_name,
-                    "application/octet-stream",
+                    mime_from_filename(&file_name),
                     &bytes,
                     false,
                     Some(24),
@@ -167,7 +197,7 @@ pub fn drop_clipboard_in_background(tx: mpsc::Sender<TrayMsg>, ctx: egui::Contex
                     match client.create_file_drop(
                         &device,
                         fname,
-                        "application/octet-stream",
+                        mime_from_filename(fname),
                         &bytes,
                         false,
                         Some(24),
@@ -252,12 +282,17 @@ pub struct DropPaletteState {
     loading: bool,
     status: Option<String>,
     rx: Option<mpsc::Receiver<PaletteBgMsg>>,
+    thumb_tx: mpsc::Sender<(String, RgbaImage)>,
+    thumb_rx: mpsc::Receiver<(String, RgbaImage)>,
+    thumbs: HashMap<String, egui::TextureHandle>,
+    pending_thumbs: HashSet<String>,
     focus_search: bool,
     save_root: PathBuf,
 }
 
 impl DropPaletteState {
     pub fn open(save_root: PathBuf) -> Self {
+        let (thumb_tx, thumb_rx) = mpsc::channel();
         let mut s = Self {
             items: Vec::new(),
             query: String::new(),
@@ -265,6 +300,10 @@ impl DropPaletteState {
             loading: false,
             status: None,
             rx: None,
+            thumb_tx,
+            thumb_rx,
+            thumbs: HashMap::new(),
+            pending_thumbs: HashSet::new(),
             focus_search: true,
             save_root,
         };
@@ -389,8 +428,45 @@ impl DropPaletteState {
             }
         }
 
-        if self.loading {
+        while let Ok((id, img)) = self.thumb_rx.try_recv() {
+            self.pending_thumbs.remove(&id);
+            let color_img = egui::ColorImage::from_rgba_unmultiplied(
+                [img.width() as usize, img.height() as usize],
+                img.as_raw(),
+            );
+            let tex = ctx.load_texture(
+                format!("drop_thumb_{id}"),
+                color_img,
+                egui::TextureOptions::LINEAR,
+            );
+            self.thumbs.insert(id, tex);
+        }
+
+        if self.loading || !self.pending_thumbs.is_empty() {
             ctx.request_repaint_after(Duration::from_millis(50));
+        }
+
+        for item in &self.items {
+            if is_image_drop(item)
+                && !item.burn_after_read
+                && !self.thumbs.contains_key(&item.id)
+                && !self.pending_thumbs.contains(&item.id)
+            {
+                self.pending_thumbs.insert(item.id.clone());
+                let id = item.id.clone();
+                let tx = self.thumb_tx.clone();
+                let ctx_bg = ctx.clone();
+                std::thread::spawn(move || {
+                    if let Ok(c) = make_client()
+                        && let Ok(bytes) = c.download_drop_file(&id, false)
+                        && let Ok(dyn_img) = image::load_from_memory(&bytes)
+                    {
+                        let thumb = dyn_img.thumbnail(140, 96).to_rgba8();
+                        let _ = tx.send((id, thumb));
+                        ctx_bg.request_repaint();
+                    }
+                });
+            }
         }
 
         let palette_id = egui::ViewportId::from_hash_of("capx_drop_palette");
@@ -566,11 +642,14 @@ impl DropPaletteState {
                                         .inner_margin(egui::Margin::symmetric(10, 8))
                                         .show(ui, |ui| {
                                             ui.horizontal(|ui| {
-                                                let (k_col, k_lbl) = match item.kind.as_str() {
-                                                    "link" => (egui::Color32::from_rgb(56, 189, 248), "LINK"),
-                                                    "image" => (egui::Color32::from_rgb(52, 211, 153), "IMG"),
-                                                    "file" => (egui::Color32::from_rgb(244, 114, 182), "FILE"),
-                                                    _ => (egui::Color32::from_rgb(129, 140, 248), "TEXT"),
+                                                let (k_col, k_lbl) = if is_image_drop(item) {
+                                                    (egui::Color32::from_rgb(52, 211, 153), "IMG")
+                                                } else {
+                                                    match item.kind.as_str() {
+                                                        "link" => (egui::Color32::from_rgb(56, 189, 248), "LINK"),
+                                                        "file" => (egui::Color32::from_rgb(244, 114, 182), "FILE"),
+                                                        _ => (egui::Color32::from_rgb(129, 140, 248), "TEXT"),
+                                                    }
                                                 };
                                                 ui.label(
                                                     egui::RichText::new(k_lbl)
@@ -609,11 +688,28 @@ impl DropPaletteState {
                                                 .or(item.file_name.as_deref())
                                                 .or(item.content_text.as_deref())
                                                 .unwrap_or("Drop item");
-                                            ui.label(
-                                                egui::RichText::new(preview)
-                                                    .size(13.0)
-                                                    .color(egui::Color32::WHITE),
-                                            );
+                                            if let Some(tex) = self.thumbs.get(&item.id) {
+                                                ui.horizontal(|ui| {
+                                                    let sz = tex.size_vec2();
+                                                    let max_h = 54.0_f32;
+                                                    let scale = (max_h / sz.y.max(1.0)).min(1.0);
+                                                    ui.add(
+                                                        egui::Image::new((tex.id(), sz * scale))
+                                                            .corner_radius(6.0),
+                                                    );
+                                                    ui.label(
+                                                        egui::RichText::new(preview)
+                                                            .size(12.5)
+                                                            .color(egui::Color32::WHITE),
+                                                    );
+                                                });
+                                            } else {
+                                                ui.label(
+                                                    egui::RichText::new(preview)
+                                                        .size(13.0)
+                                                        .color(egui::Color32::WHITE),
+                                                );
+                                            }
                                         })
                                         .response;
 
@@ -676,7 +772,7 @@ impl DropPaletteState {
                         .create_file_drop(
                             &device,
                             &fname,
-                            "application/octet-stream",
+                            mime_from_filename(&fname),
                             &bytes,
                             false,
                             Some(24),
