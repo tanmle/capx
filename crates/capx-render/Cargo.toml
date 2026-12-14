@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 ab_glyph.workspace = true
+capx-capture = { path = "../capx-capture" }
 capx-core = { path = "../capx-core" }
 image.workspace = true
 thiserror.workspace = true

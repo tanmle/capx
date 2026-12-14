@@ -1,3 +1,5 @@
+pub mod video;
+
 use std::io::Cursor;
 use std::path::Path;
 
@@ -15,6 +17,8 @@ pub enum RenderError {
     InvalidDimensions(u32, u32),
     #[error("image encoding failed: {0}")]
     Encode(#[from] image::ImageError),
+    #[error("video export failed: {0}")]
+    Video(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

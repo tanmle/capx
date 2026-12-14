@@ -2,6 +2,7 @@
 
 mod autostart;
 mod overlay;
+mod recorder_ui;
 mod tray;
 
 use arboard::Clipboard;

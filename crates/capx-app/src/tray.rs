@@ -3,7 +3,7 @@ use std::process::Command;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use capx_capture::capture_primary_monitor;
+use capx_capture::{RegionRecorder, capture_primary_monitor};
 use capx_sync::{AppConfig, updater};
 use eframe::egui;
 use global_hotkey::hotkey::{Code, HotKey, Modifiers};
@@ -12,6 +12,9 @@ use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
 use crate::overlay::{CapxOverlayApp, OverlayOutcome};
+use crate::recorder_ui::{
+    ActiveRecording, PreviewOutcome, RecordingControlAction, RecordingPreviewState,
+};
 
 #[derive(Debug)]
 enum TrayMsg {
@@ -52,6 +55,10 @@ struct ResidentTrayApp {
 
     // Non-blocking floating desktop toast (shown AFTER overlay closes)
     toast: Option<(String, Instant)>,
+
+    // Screen / GIF / MP4 recording & mini trim preview
+    active_recording: Option<ActiveRecording>,
+    recording_preview: Option<RecordingPreviewState>,
 }
 
 impl ResidentTrayApp {
@@ -209,6 +216,35 @@ impl eframe::App for ResidentTrayApp {
                     });
                     ctx.request_repaint();
                 }
+                Some(OverlayOutcome::StartRecord {
+                    region_phys,
+                    region_logical,
+                    scale,
+                    monitor_origin,
+                    project_slug,
+                    project_name,
+                    remote_project_id,
+                    expires_in_hours,
+                }) => {
+                    self.overlay_visible = false;
+                    ctx.send_viewport_cmd_to(overlay_id, egui::ViewportCommand::Visible(false));
+                    match RegionRecorder::start(region_phys, 15, monitor_origin, scale) {
+                        Ok(recorder) => {
+                            self.active_recording = Some(ActiveRecording {
+                                recorder,
+                                region_logical,
+                                project_slug,
+                                project_name,
+                                remote_project_id,
+                                expires_in_hours,
+                            });
+                        }
+                        Err(e) => {
+                            self.show_toast(ctx, format!("Recording failed: {e}"), 2400);
+                        }
+                    }
+                    ctx.request_repaint();
+                }
                 _ => {}
             }
         }
@@ -278,6 +314,55 @@ impl eframe::App for ResidentTrayApp {
                 ctx.send_viewport_cmd_to(*id, egui::ViewportCommand::Close);
             }
             self.pinned_windows.retain(|p| !to_unpin.contains(&p.id));
+        }
+
+        // 1c. Active Screen Recording Pill & Border
+        if let Some(mut rec) = self.active_recording.take() {
+            match rec.show(ctx, self.overlay_bounds) {
+                RecordingControlAction::Continue => {
+                    self.active_recording = Some(rec);
+                }
+                RecordingControlAction::Cancelled => {
+                    let _ = rec.recorder.stop();
+                    self.show_toast(ctx, "Recording discarded".to_string(), 1400);
+                }
+                RecordingControlAction::StopRequested => {
+                    let slug = rec.project_slug;
+                    let name = rec.project_name;
+                    let remote_id = rec.remote_project_id;
+                    let expires = rec.expires_in_hours;
+                    if let Some(session) = rec.recorder.stop() {
+                        if session.frames.is_empty() {
+                            self.show_toast(ctx, "No frames captured".to_string(), 1600);
+                        } else {
+                            self.recording_preview = Some(RecordingPreviewState::new(
+                                session,
+                                slug,
+                                name,
+                                remote_id,
+                                expires,
+                                self.save_root.clone(),
+                            ));
+                        }
+                    }
+                    ctx.request_repaint();
+                }
+            }
+        }
+
+        // 1d. Recording Trim & Export Preview Window
+        if let Some(mut preview) = self.recording_preview.take() {
+            match preview.show(ctx) {
+                PreviewOutcome::Continue => {
+                    self.recording_preview = Some(preview);
+                }
+                PreviewOutcome::Close { toast } => {
+                    if let Some(msg) = toast {
+                        self.show_toast(ctx, msg, 2000);
+                    }
+                    ctx.request_repaint();
+                }
+            }
         }
 
         // 2. Non-blocking Floating Toast Viewport (stays 1.6s AFTER overlay vanishes)
@@ -485,6 +570,8 @@ pub fn run_tray_daemon() -> anyhow::Result<()> {
                 pinned_windows: Vec::new(),
                 next_pin_id: 0,
                 toast: None,
+                active_recording: None,
+                recording_preview: None,
             }))
         }),
     )

@@ -19,6 +19,16 @@ pub enum OverlayOutcome {
     Continue,
     Close { toast: Option<String> },
     Pin { image: image::RgbaImage },
+    StartRecord {
+        region_phys: Rect,
+        region_logical: Rect,
+        scale: f32,
+        monitor_origin: (i32, i32),
+        project_slug: String,
+        project_name: String,
+        remote_project_id: Option<String>,
+        expires_in_hours: Option<u32>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -827,6 +837,21 @@ impl CapxOverlayApp {
             {
                 return OverlayOutcome::Pin { image: img };
             }
+            if let Some(sel) = self.selection
+                && ctx.input(|i| !i.modifiers.any() && i.key_pressed(egui::Key::R))
+            {
+                let active_proj = self.config.registry.active().clone();
+                return OverlayOutcome::StartRecord {
+                    region_phys: sel.to_physical(scale),
+                    region_logical: sel,
+                    scale,
+                    monitor_origin: (self.frame.monitor.x, self.frame.monitor.y),
+                    project_slug: active_proj.slug,
+                    project_name: active_proj.name,
+                    remote_project_id: active_proj.remote_project_id,
+                    expires_in_hours: self.expires_in_hours,
+                };
+            }
         }
 
         let tex_id = self.ensure_texture(ctx).id();
@@ -1228,7 +1253,7 @@ impl CapxOverlayApp {
                 });
 
             // 6b. Compact Horizontal Bottom Action Bar (right-aligned to sel.right())
-            let h_w = 430.0_f32.min(screen_size.x - 16.0);
+            let h_w = 472.0_f32.min(screen_size.x - 16.0);
             let h_h = 36.0_f32;
             let h_x = (sel.right() - h_w).clamp(6.0, (screen_size.x - h_w - 6.0).max(6.0));
             let h_y = if sel.bottom() + h_h + 10.0 <= screen_size.y {
@@ -1316,6 +1341,22 @@ impl CapxOverlayApp {
                             && let Ok(img) = self.render_selected_region(scale)
                         {
                             outcome = OverlayOutcome::Pin { image: img };
+                        }
+                        if dark_pill_btn(ui, "Rec", false)
+                            .on_hover_text("Record GIF / MP4 of selected region (R)")
+                            .clicked()
+                        {
+                            let active_proj = self.config.registry.active().clone();
+                            outcome = OverlayOutcome::StartRecord {
+                                region_phys: sel.to_physical(scale),
+                                region_logical: sel,
+                                scale,
+                                monitor_origin: (self.frame.monitor.x, self.frame.monitor.y),
+                                project_slug: active_proj.slug,
+                                project_name: active_proj.name,
+                                remote_project_id: active_proj.remote_project_id,
+                                expires_in_hours: self.expires_in_hours,
+                            };
                         }
                         let upload_btn = egui::Button::new(
                             egui::RichText::new("Upload")
