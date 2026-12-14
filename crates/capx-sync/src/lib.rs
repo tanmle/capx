@@ -377,6 +377,132 @@ impl MyDayClient {
         }
         Ok(resp.json()?)
     }
+
+    pub fn list_drops(&self, limit: u32) -> Result<Vec<DropItem>, SyncError> {
+        let url = format!("{}/api/capx/drops?limit={}", self.base_url, limit);
+        let resp = self.http.get(url).bearer_auth(&self.token).send()?;
+        if !resp.status().is_success() {
+            return Err(SyncError::Server {
+                status: resp.status().as_u16(),
+                body: resp.text().unwrap_or_default(),
+            });
+        }
+        let parsed: DropsListResponse = resp.json()?;
+        Ok(parsed.drops)
+    }
+
+    pub fn create_text_drop(
+        &self,
+        device_name: &str,
+        content_text: &str,
+        burn_after_read: bool,
+        expires_in_hours: Option<u32>,
+    ) -> Result<DropItem, SyncError> {
+        let url = format!("{}/api/capx/drops", self.base_url);
+        let payload = serde_json::json!({
+            "device_name": device_name,
+            "content_text": content_text,
+            "burn_after_read": burn_after_read,
+            "expires_in_hours": expires_in_hours,
+        });
+        let resp = self
+            .http
+            .post(url)
+            .bearer_auth(&self.token)
+            .json(&payload)
+            .send()?;
+        if !resp.status().is_success() {
+            return Err(SyncError::Server {
+                status: resp.status().as_u16(),
+                body: resp.text().unwrap_or_default(),
+            });
+        }
+        Ok(resp.json()?)
+    }
+
+    pub fn create_file_drop(
+        &self,
+        device_name: &str,
+        file_name: &str,
+        mime_type: &str,
+        bytes: &[u8],
+        burn_after_read: bool,
+        expires_in_hours: Option<u32>,
+    ) -> Result<DropItem, SyncError> {
+        let part = reqwest::blocking::multipart::Part::bytes(bytes.to_vec())
+            .file_name(file_name.to_string())
+            .mime_str(mime_type)?;
+        let mut form = reqwest::blocking::multipart::Form::new()
+            .part("file", part)
+            .text("device_name", device_name.to_string())
+            .text("burn_after_read", burn_after_read.to_string());
+        if let Some(hours) = expires_in_hours {
+            form = form.text("expires_in_hours", hours.to_string());
+        }
+        let url = format!("{}/api/capx/drops", self.base_url);
+        let resp = self
+            .http
+            .post(url)
+            .bearer_auth(&self.token)
+            .multipart(form)
+            .send()?;
+        if !resp.status().is_success() {
+            return Err(SyncError::Server {
+                status: resp.status().as_u16(),
+                body: resp.text().unwrap_or_default(),
+            });
+        }
+        Ok(resp.json()?)
+    }
+
+    pub fn download_drop_file(&self, id: &str, consume: bool) -> Result<Vec<u8>, SyncError> {
+        let url = format!(
+            "{}/api/capx/drops/{}/file{}",
+            self.base_url,
+            id,
+            if consume { "?consume=1" } else { "" }
+        );
+        let resp = self.http.get(url).bearer_auth(&self.token).send()?;
+        if !resp.status().is_success() {
+            return Err(SyncError::Server {
+                status: resp.status().as_u16(),
+                body: resp.text().unwrap_or_default(),
+            });
+        }
+        Ok(resp.bytes()?.to_vec())
+    }
+
+    pub fn delete_drop(&self, id: &str) -> Result<(), SyncError> {
+        let url = format!("{}/api/capx/drops/{}", self.base_url, id);
+        let resp = self.http.delete(url).bearer_auth(&self.token).send()?;
+        if !resp.status().is_success() {
+            return Err(SyncError::Server {
+                status: resp.status().as_u16(),
+                body: resp.text().unwrap_or_default(),
+            });
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DropItem {
+    pub id: String,
+    pub device_name: String,
+    pub kind: String,
+    pub title: Option<String>,
+    pub content_text: Option<String>,
+    pub file_name: Option<String>,
+    pub mime_type: Option<String>,
+    pub size_bytes: u64,
+    pub burn_after_read: bool,
+    pub created_at: String,
+    pub file_url: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct DropsListResponse {
+    drops: Vec<DropItem>,
 }
 
 #[cfg(test)]

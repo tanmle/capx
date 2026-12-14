@@ -11,14 +11,17 @@ use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
 use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
+use crate::drop_ui::{DropPaletteState, PaletteOutcome, drop_clipboard_in_background};
 use crate::overlay::{CapxOverlayApp, OverlayOutcome};
 use crate::recorder_ui::{
     ActiveRecording, PreviewOutcome, RecordingControlAction, RecordingPreviewState,
 };
 
 #[derive(Debug)]
-enum TrayMsg {
+pub enum TrayMsg {
     Capture,
+    DropClipboard,
+    OpenDropPalette,
     OpenFolder,
     OpenSettings,
     ToggleAutostart,
@@ -59,6 +62,9 @@ struct ResidentTrayApp {
     // Screen / GIF / MP4 recording & mini trim preview
     active_recording: Option<ActiveRecording>,
     recording_preview: Option<RecordingPreviewState>,
+
+    // Cross-device Drop Palette
+    drop_palette: Option<DropPaletteState>,
 }
 
 impl ResidentTrayApp {
@@ -104,6 +110,19 @@ impl eframe::App for ResidentTrayApp {
                     if !self.overlay_visible {
                         self.trigger_capture(ctx);
                     }
+                }
+                TrayMsg::DropClipboard => {
+                    drop_clipboard_in_background(self.tx.clone(), ctx.clone());
+                }
+                TrayMsg::OpenDropPalette => {
+                    if self.drop_palette.is_some() {
+                        self.drop_palette = None;
+                        let id = egui::ViewportId::from_hash_of("capx_drop_palette");
+                        ctx.send_viewport_cmd_to(id, egui::ViewportCommand::Visible(false));
+                    } else {
+                        self.drop_palette = Some(DropPaletteState::open(self.save_root.clone()));
+                    }
+                    ctx.request_repaint();
                 }
                 TrayMsg::OpenFolder => open_folder(&self.save_root),
                 TrayMsg::OpenSettings => spawn_subcommand("settings"),
@@ -365,6 +384,21 @@ impl eframe::App for ResidentTrayApp {
             }
         }
 
+        // 1e. Cross-Device Drop Palette
+        if let Some(mut palette) = self.drop_palette.take() {
+            match palette.show(ctx, self.overlay_bounds, &self.tx) {
+                PaletteOutcome::Continue => {
+                    self.drop_palette = Some(palette);
+                }
+                PaletteOutcome::Close { toast } => {
+                    if let Some(msg) = toast {
+                        self.show_toast(ctx, msg, 1800);
+                    }
+                    ctx.request_repaint();
+                }
+            }
+        }
+
         // 2. Non-blocking Floating Toast Viewport (stays 1.6s AFTER overlay vanishes)
         if let Some((msg, deadline)) = self.toast.clone() {
             if Instant::now() >= deadline {
@@ -440,6 +474,8 @@ pub fn run_tray_daemon() -> anyhow::Result<()> {
 
     let menu = Menu::new();
     let capture_item = MenuItem::new("Capture Now (Alt+Shift+A / PrtSc)", true, None);
+    let drop_clip_item = MenuItem::new("Drop Clipboard (Alt+Shift+D)", true, None);
+    let drop_palette_item = MenuItem::new("Open Drop Palette (Alt+Shift+V)", true, None);
     let project_item = MenuItem::new(
         format!("Project: {}", cfg.registry.active().name),
         false,
@@ -456,6 +492,8 @@ pub fn run_tray_daemon() -> anyhow::Result<()> {
     let update_item = MenuItem::new("Check for Updates", true, None);
     let quit_item = MenuItem::new("Quit CapX", true, None);
     menu.append(&capture_item)?;
+    menu.append(&drop_clip_item)?;
+    menu.append(&drop_palette_item)?;
     menu.append(&project_item)?;
     menu.append(&open_folder_item)?;
     menu.append(&settings_item)?;
@@ -476,6 +514,10 @@ pub fn run_tray_daemon() -> anyhow::Result<()> {
     let _ = hotkey_mgr.register(hotkey);
     let prt_hotkey = HotKey::new(None, Code::PrintScreen);
     let _ = hotkey_mgr.register(prt_hotkey);
+    let drop_hotkey = HotKey::new(Some(Modifiers::ALT | Modifiers::SHIFT), Code::KeyD);
+    let _ = hotkey_mgr.register(drop_hotkey);
+    let palette_hotkey = HotKey::new(Some(Modifiers::ALT | Modifiers::SHIFT), Code::KeyV);
+    let _ = hotkey_mgr.register(palette_hotkey);
 
     let (tx, rx) = mpsc::channel::<TrayMsg>();
 
@@ -497,6 +539,8 @@ pub fn run_tray_daemon() -> anyhow::Result<()> {
     };
 
     let capture_id = capture_item.id().clone();
+    let drop_clip_id = drop_clip_item.id().clone();
+    let drop_palette_id = drop_palette_item.id().clone();
     let open_folder_id = open_folder_item.id().clone();
     let settings_id = settings_item.id().clone();
     let autostart_id = autostart_item.id().clone();
@@ -504,6 +548,8 @@ pub fn run_tray_daemon() -> anyhow::Result<()> {
     let quit_id = quit_item.id().clone();
     let hotkey_id = hotkey.id();
     let prt_id = prt_hotkey.id();
+    let drop_hotkey_id = drop_hotkey.id();
+    let palette_hotkey_id = palette_hotkey.id();
     let save_root = cfg.save_root;
 
     eframe::run_native(
@@ -529,6 +575,10 @@ pub fn run_tray_daemon() -> anyhow::Result<()> {
             MenuEvent::set_event_handler(Some(move |ev: MenuEvent| {
                 let msg = if ev.id == capture_id {
                     Some(TrayMsg::Capture)
+                } else if ev.id == drop_clip_id {
+                    Some(TrayMsg::DropClipboard)
+                } else if ev.id == drop_palette_id {
+                    Some(TrayMsg::OpenDropPalette)
                 } else if ev.id == open_folder_id {
                     Some(TrayMsg::OpenFolder)
                 } else if ev.id == settings_id {
@@ -551,9 +601,17 @@ pub fn run_tray_daemon() -> anyhow::Result<()> {
             let ctx3 = cc.egui_ctx.clone();
             let tx3 = tx.clone();
             GlobalHotKeyEvent::set_event_handler(Some(move |ev: GlobalHotKeyEvent| {
-                if ev.state == HotKeyState::Pressed && (ev.id == hotkey_id || ev.id == prt_id) {
-                    let _ = tx3.send(TrayMsg::Capture);
-                    ctx3.request_repaint();
+                if ev.state == HotKeyState::Pressed {
+                    if ev.id == hotkey_id || ev.id == prt_id {
+                        let _ = tx3.send(TrayMsg::Capture);
+                        ctx3.request_repaint();
+                    } else if ev.id == drop_hotkey_id {
+                        let _ = tx3.send(TrayMsg::DropClipboard);
+                        ctx3.request_repaint();
+                    } else if ev.id == palette_hotkey_id {
+                        let _ = tx3.send(TrayMsg::OpenDropPalette);
+                        ctx3.request_repaint();
+                    }
                 }
             }));
 
@@ -572,6 +630,7 @@ pub fn run_tray_daemon() -> anyhow::Result<()> {
                 toast: None,
                 active_recording: None,
                 recording_preview: None,
+                drop_palette: None,
             }))
         }),
     )
