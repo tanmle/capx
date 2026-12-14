@@ -264,6 +264,10 @@ pub fn drop_clipboard_in_background(tx: mpsc::Sender<TrayMsg>, ctx: egui::Contex
     });
 }
 
+pub fn fetch_drops_once() -> Option<Vec<DropItem>> {
+    make_client().ok()?.list_drops(30).ok()
+}
+
 pub enum PaletteOutcome {
     Continue,
     Close { toast: Option<String> },
@@ -320,6 +324,24 @@ impl DropPaletteState {
             let res = make_client().and_then(|c| c.list_drops(30).map_err(|e| format!("{e}")));
             let _ = tx.send(PaletteBgMsg::Loaded(res));
         });
+    }
+
+    pub fn merge_live_drops(&mut self, fresh: Vec<DropItem>) {
+        if self.items.len() == fresh.len()
+            && self
+                .items
+                .iter()
+                .zip(fresh.iter())
+                .all(|(a, b)| a.id == b.id)
+        {
+            return;
+        }
+        self.items = fresh;
+        if !self.items.is_empty() && self.selected >= self.items.len() {
+            self.selected = self.items.len() - 1;
+        }
+        self.loading = false;
+        self.status = None;
     }
 
     fn pull_item(&mut self, ctx: &egui::Context, item: DropItem, open_link: bool) {

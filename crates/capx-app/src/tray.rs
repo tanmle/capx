@@ -4,14 +4,17 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use capx_capture::{RegionRecorder, capture_primary_monitor};
-use capx_sync::{AppConfig, updater};
+use capx_sync::{AppConfig, DropItem, updater};
 use eframe::egui;
 use global_hotkey::hotkey::{Code, HotKey, Modifiers};
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
 use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
-use crate::drop_ui::{DropPaletteState, PaletteOutcome, drop_clipboard_in_background};
+use crate::drop_ui::{
+    DropPaletteState, PaletteOutcome, current_device_name, drop_clipboard_in_background,
+    fetch_drops_once,
+};
 use crate::overlay::{CapxOverlayApp, OverlayOutcome};
 use crate::recorder_ui::{
     ActiveRecording, PreviewOutcome, RecordingControlAction, RecordingPreviewState,
@@ -22,6 +25,7 @@ pub enum TrayMsg {
     Capture,
     DropClipboard,
     OpenDropPalette,
+    DropsSynced(Vec<DropItem>),
     OpenFolder,
     OpenSettings,
     ToggleAutostart,
@@ -63,8 +67,10 @@ struct ResidentTrayApp {
     active_recording: Option<ActiveRecording>,
     recording_preview: Option<RecordingPreviewState>,
 
-    // Cross-device Drop Palette
+    // Cross-device Drop Palette & live sync
     drop_palette: Option<DropPaletteState>,
+    last_seen_drop_id: Option<String>,
+    drops_initialized: bool,
 }
 
 impl ResidentTrayApp {
@@ -123,6 +129,34 @@ impl eframe::App for ResidentTrayApp {
                         self.drop_palette = Some(DropPaletteState::open(self.save_root.clone()));
                     }
                     ctx.request_repaint();
+                }
+                TrayMsg::DropsSynced(items) => {
+                    let newest = items.first().cloned();
+                    if let Some(palette) = &mut self.drop_palette {
+                        palette.merge_live_drops(items);
+                    }
+                    if let Some(top) = newest {
+                        let is_new = self.last_seen_drop_id.as_deref() != Some(top.id.as_str());
+                        if self.drops_initialized
+                            && is_new
+                            && !self.overlay_visible
+                            && top.device_name != current_device_name()
+                        {
+                            let preview = top
+                                .title
+                                .as_deref()
+                                .or(top.file_name.as_deref())
+                                .unwrap_or("item");
+                            let short: String = preview.chars().take(36).collect();
+                            self.show_toast(
+                                ctx,
+                                format!("New Drop from {}: {}", top.device_name, short),
+                                2600,
+                            );
+                        }
+                        self.last_seen_drop_id = Some(top.id);
+                    }
+                    self.drops_initialized = true;
                 }
                 TrayMsg::OpenFolder => open_folder(&self.save_root),
                 TrayMsg::OpenSettings => spawn_subcommand("settings"),
@@ -615,6 +649,18 @@ pub fn run_tray_daemon() -> anyhow::Result<()> {
                 }
             }));
 
+            let ctx4 = cc.egui_ctx.clone();
+            let tx4 = tx.clone();
+            std::thread::spawn(move || {
+                loop {
+                    if let Some(items) = fetch_drops_once() {
+                        let _ = tx4.send(TrayMsg::DropsSynced(items));
+                        ctx4.request_repaint();
+                    }
+                    std::thread::sleep(Duration::from_millis(2500));
+                }
+            });
+
             Ok(Box::new(ResidentTrayApp {
                 _tray: tray,
                 _hotkey_mgr: hotkey_mgr,
@@ -631,6 +677,8 @@ pub fn run_tray_daemon() -> anyhow::Result<()> {
                 active_recording: None,
                 recording_preview: None,
                 drop_palette: None,
+                last_seen_drop_id: None,
+                drops_initialized: false,
             }))
         }),
     )
