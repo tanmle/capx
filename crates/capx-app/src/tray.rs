@@ -132,7 +132,9 @@ impl eframe::App for ResidentTrayApp {
                     self.overlay_visible = false;
                     ctx.send_viewport_cmd_to(overlay_id, egui::ViewportCommand::Visible(false));
                     if let Some(msg) = toast {
-                        self.toast = Some((msg, Instant::now() + Duration::from_millis(1400)));
+                        self.toast = Some((msg, Instant::now() + Duration::from_millis(1800)));
+                        let toast_id = egui::ViewportId::from_hash_of("capx_floating_toast");
+                        ctx.send_viewport_cmd_to(toast_id, egui::ViewportCommand::Visible(true));
                     }
                     ctx.request_repaint();
                 }
@@ -241,12 +243,14 @@ impl eframe::App for ResidentTrayApp {
                 let builder = egui::ViewportBuilder::default()
                     .with_position([tx, 22.0])
                     .with_inner_size([toast_w, toast_h])
+                    .with_visible(true)
                     .with_decorations(false)
                     .with_transparent(true)
                     .with_mouse_passthrough(true)
                     .with_taskbar(false)
                     .with_always_on_top();
 
+                ctx.request_repaint_after(Duration::from_millis(50));
                 ctx.show_viewport_immediate(toast_id, builder, |ui_ctx, _class| {
                     egui::CentralPanel::default()
                         .frame(
