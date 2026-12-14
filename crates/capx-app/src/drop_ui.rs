@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::sync::mpsc;
 use std::time::Duration;
 
-use arboard::Clipboard;
+use arboard::{Clipboard, ImageData};
 use capx_sync::{AppConfig, DropItem, MyDayClient};
 use eframe::egui;
 use image::{ImageFormat, RgbaImage};
@@ -322,12 +322,13 @@ impl DropPaletteState {
         });
     }
 
-    fn pull_item(&mut self, item: DropItem, open_link: bool) {
+    fn pull_item(&mut self, ctx: &egui::Context, item: DropItem, open_link: bool) {
         self.loading = true;
         self.status = Some("Fetching...".to_string());
         let (tx, rx) = mpsc::channel();
         self.rx = Some(rx);
         let save_root = self.save_root.clone();
+        let ctx_bg = ctx.clone();
 
         std::thread::spawn(move || {
             if let Some(txt) = &item.content_text {
@@ -348,6 +349,7 @@ impl DropPaletteState {
                     "Copied to clipboard".to_string()
                 };
                 let _ = tx.send(PaletteBgMsg::ActionDone(Ok(msg)));
+                ctx_bg.request_repaint();
                 return;
             }
 
@@ -355,6 +357,7 @@ impl DropPaletteState {
                 Ok(c) => c,
                 Err(e) => {
                     let _ = tx.send(PaletteBgMsg::ActionDone(Err(e)));
+                    ctx_bg.request_repaint();
                     return;
                 }
             };
@@ -367,14 +370,33 @@ impl DropPaletteState {
                         .clone()
                         .unwrap_or_else(|| format!("drop_{}.bin", &item.id[..8.min(item.id.len())]));
                     let out_path = dl_dir.join(&fname);
+                    let mut copied_img = false;
+                    if is_image_drop(&item)
+                        && let Ok(dyn_img) = image::load_from_memory(&bytes)
+                    {
+                        let rgba = dyn_img.to_rgba8();
+                        if let Ok(mut cb) = Clipboard::new() {
+                            let _ = cb.set_image(ImageData {
+                                width: rgba.width() as usize,
+                                height: rgba.height() as usize,
+                                bytes: std::borrow::Cow::Owned(rgba.into_raw()),
+                            });
+                            copied_img = true;
+                        }
+                    }
                     match std::fs::write(&out_path, &bytes) {
                         Ok(_) => {
-                            if let Ok(mut cb) = Clipboard::new() {
+                            if !copied_img
+                                && let Ok(mut cb) = Clipboard::new()
+                            {
                                 let _ = cb.set_text(out_path.display().to_string());
                             }
-                            let _ = tx.send(PaletteBgMsg::ActionDone(Ok(format!(
-                                "Saved {fname} (path copied)"
-                            ))));
+                            let msg = if copied_img {
+                                format!("Copied image & saved {fname}")
+                            } else {
+                                format!("Saved {fname} (path copied)")
+                            };
+                            let _ = tx.send(PaletteBgMsg::ActionDone(Ok(msg)));
                         }
                         Err(e) => {
                             let _ = tx.send(PaletteBgMsg::ActionDone(Err(format!("Write failed: {e}"))));
@@ -385,6 +407,7 @@ impl DropPaletteState {
                     let _ = tx.send(PaletteBgMsg::ActionDone(Err(format!("Download failed: {e}"))));
                 }
             }
+            ctx_bg.request_repaint();
         });
     }
 
@@ -635,7 +658,7 @@ impl DropPaletteState {
                                         egui::Color32::from_rgb(51, 65, 85)
                                     };
 
-                                    let resp = egui::Frame::NONE
+                                    egui::Frame::NONE
                                         .fill(bg)
                                         .stroke(egui::Stroke::new(1.0_f32, stroke_col))
                                         .corner_radius(10.0)
@@ -673,10 +696,10 @@ impl DropPaletteState {
                                                 ui.with_layout(
                                                     egui::Layout::right_to_left(egui::Align::Center),
                                                     |ui| {
-                                                        if ui.small_button("Del").clicked() {
+                                                        if ui.button("Del").clicked() {
                                                             trigger_delete = Some(item.id.clone());
                                                         }
-                                                        if ui.small_button("Use").clicked() {
+                                                        if ui.button("Use").clicked() {
                                                             trigger_pull = Some((item.clone(), false));
                                                         }
                                                     },
@@ -710,12 +733,7 @@ impl DropPaletteState {
                                                         .color(egui::Color32::WHITE),
                                                 );
                                             }
-                                        })
-                                        .response;
-
-                                    if resp.interact(egui::Sense::click()).double_clicked() {
-                                        trigger_pull = Some((item.clone(), false));
-                                    }
+                                        });
                                 }
                             });
                     }
@@ -791,7 +809,7 @@ impl DropPaletteState {
             self.refresh();
         }
         if let Some((item, open_link)) = trigger_pull {
-            self.pull_item(item, open_link);
+            self.pull_item(ctx, item, open_link);
         }
         if let Some(del_id) = trigger_delete {
             self.items.retain(|i| i.id != del_id);
