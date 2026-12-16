@@ -3,11 +3,12 @@
 mod autostart;
 mod drop_ui;
 mod overlay;
+mod placement;
 mod recorder_ui;
 mod tray;
 
 use arboard::Clipboard;
-use capx_capture::{CapturedFrame, MonitorInfo, capture_primary_monitor};
+use capx_capture::{CapturedFrame, MonitorInfo, capture_monitor_at_cursor};
 use capx_sync::{AppConfig, MyDayClient, fetch_screenshot_bundle, load_recent_captures, updater};
 use clap::{Parser, Subcommand};
 use eframe::egui;
@@ -90,6 +91,7 @@ enum ConfigAction {
 }
 
 fn main() -> anyhow::Result<()> {
+    capx_capture::ensure_dpi_awareness();
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .init();
@@ -249,23 +251,15 @@ fn main() -> anyhow::Result<()> {
 }
 
 fn run_overlay(cfg: AppConfig) -> anyhow::Result<()> {
-    let frame = capture_primary_monitor()?;
-    let scale = if frame.monitor.scale_factor > 0.0 {
-        frame.monitor.scale_factor
-    } else {
-        1.0
-    };
-    let logical_w = frame.image.width() as f32 / scale;
-    let logical_h = frame.image.height() as f32 / scale;
-    let pos_x = frame.monitor.x as f32 / scale;
-    let pos_y = frame.monitor.y as f32 / scale;
+    let frame = capture_monitor_at_cursor()?;
+    let (pos, size) = placement::NativeRect::of_monitor(&frame.monitor).logical_guess(&frame.monitor);
 
     // Hidden until first wgpu/Metal/DX12 frame is ready to avoid any flash on open.
     let options = eframe::NativeOptions {
         renderer: eframe::Renderer::Wgpu,
         viewport: egui::ViewportBuilder::default()
-            .with_position([pos_x, pos_y])
-            .with_inner_size([logical_w, logical_h])
+            .with_position(pos)
+            .with_inner_size(size)
             .with_decorations(false)
             .with_transparent(true)
             .with_visible(false)
@@ -278,6 +272,7 @@ fn run_overlay(cfg: AppConfig) -> anyhow::Result<()> {
         options,
         Box::new(|cc| {
             let mut app = CapxOverlayApp::new(frame, cfg);
+            app.set_screen_context(None);
             app.ensure_texture(&cc.egui_ctx);
             Ok(Box::new(app))
         }),

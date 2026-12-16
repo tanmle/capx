@@ -2,11 +2,13 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use arboard::Clipboard;
-use capx_capture::{RecordedSession, RegionRecorder};
+use capx_capture::{MonitorInfo, RecordedSession, RegionRecorder};
 use capx_core::Rect;
 use capx_render::video::{apply_click_ripples, encode_gif, encode_mp4};
 use capx_sync::{AppConfig, MyDayClient, save_local_capture, update_capture_urls};
 use eframe::egui;
+
+use crate::placement::{NativeRect, Placement, align_viewport};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VideoFormat {
@@ -16,7 +18,11 @@ pub enum VideoFormat {
 
 pub struct ActiveRecording {
     pub recorder: RegionRecorder,
-    pub region_logical: Rect,
+    /// Recorded region in OS-native desktop units (absolute).
+    pub region_native: Rect,
+    /// Monitor the region lives on.
+    pub monitor: MonitorInfo,
+    pub pill_placement: Option<Placement>,
     pub project_slug: String,
     pub project_name: String,
     pub remote_project_id: Option<String>,
@@ -30,25 +36,25 @@ pub enum RecordingControlAction {
 }
 
 impl ActiveRecording {
-    pub fn show(
-        &mut self,
-        ctx: &egui::Context,
-        screen_bounds: ([f32; 2], [f32; 2]),
-    ) -> RecordingControlAction {
+    pub fn show(&mut self, ctx: &egui::Context) -> RecordingControlAction {
         let mut action = RecordingControlAction::Continue;
         ctx.request_repaint_after(Duration::from_millis(120));
 
-        // 1. Click-through recording border placed 3px OUTSIDE the captured rect
+        let k = self.monitor.native_per_point();
+        let mon = self.monitor.native_rect();
+        let reg = self.region_native;
+
+        // 1. Click-through recording border placed 3pt OUTSIDE the captured rect,
+        //    on the monitor being recorded (native coords, mixed-DPI safe).
         let border_id = egui::ViewportId::from_hash_of("capx_rec_border");
-        let b_pad = 3.0_f32;
-        let b_pos = [
-            (self.region_logical.x - b_pad).max(0.0),
-            (self.region_logical.y - b_pad).max(0.0),
-        ];
-        let b_size = [
-            (self.region_logical.width + b_pad * 2.0).max(20.0),
-            (self.region_logical.height + b_pad * 2.0).max(20.0),
-        ];
+        let b_pad = 3.0_f32 * k;
+        let border_target = NativeRect::new(
+            (reg.x - b_pad).max(mon.x),
+            (reg.y - b_pad).max(mon.y),
+            (reg.width + b_pad * 2.0).max(20.0 * k),
+            (reg.height + b_pad * 2.0).max(20.0 * k),
+        );
+        let (b_pos, b_size) = border_target.logical_guess(&self.monitor);
         let border_builder = egui::ViewportBuilder::default()
             .with_position(b_pos)
             .with_inner_size(b_size)
@@ -60,6 +66,7 @@ impl ActiveRecording {
 
         let paused = self.recorder.is_paused();
         ctx.show_viewport_immediate(border_id, border_builder, |ui_ctx, _class| {
+            align_viewport(ui_ctx, border_target, true);
             egui::CentralPanel::default()
                 .frame(egui::Frame::NONE)
                 .show(ui_ctx, |ui| {
@@ -82,20 +89,26 @@ impl ActiveRecording {
         let pill_id = egui::ViewportId::from_hash_of("capx_rec_pill");
         let pill_w = 276.0_f32;
         let pill_h = 38.0_f32;
-        let mon_w = screen_bounds.1[0].max(1280.0);
-        let mon_h = screen_bounds.1[1].max(720.0);
-        let px = (self.region_logical.x + (self.region_logical.width - pill_w) * 0.5)
-            .clamp(8.0, (mon_w - pill_w - 8.0).max(8.0));
-        let py = if self.region_logical.y - pill_h - 10.0 >= 8.0 {
-            self.region_logical.y - pill_h - 10.0
-        } else if self.region_logical.bottom() + pill_h + 10.0 <= mon_h {
-            self.region_logical.bottom() + 10.0
+        let (pw, ph) = (pill_w * k, pill_h * k);
+        let gap = 10.0 * k;
+        let edge = 8.0 * k;
+        let px = (reg.x + (reg.width - pw) * 0.5)
+            .clamp(mon.x + edge, (mon.right() - pw - edge).max(mon.x + edge));
+        let py = if reg.y - ph - gap >= mon.y + edge {
+            reg.y - ph - gap
+        } else if reg.bottom() + ph + gap <= mon.bottom() {
+            reg.bottom() + gap
         } else {
-            16.0
+            mon.y + 16.0 * k
         };
+        let pill_target = NativeRect::new(px, py, pw, ph);
+        let (pill_pos, _) = pill_target.logical_guess(&self.monitor);
+        let pill_placement = self
+            .pill_placement
+            .get_or_insert_with(|| Placement::new(pill_target, false));
 
         let pill_builder = egui::ViewportBuilder::default()
-            .with_position([px, py])
+            .with_position(pill_pos)
             .with_inner_size([pill_w, pill_h])
             .with_decorations(false)
             .with_transparent(true)
@@ -110,6 +123,7 @@ impl ActiveRecording {
         let mut do_toggle_pause = false;
 
         ctx.show_viewport_immediate(pill_id, pill_builder, |ui_ctx, _class| {
+            pill_placement.tick(ui_ctx);
             egui::CentralPanel::default()
                 .frame(
                     egui::Frame::NONE

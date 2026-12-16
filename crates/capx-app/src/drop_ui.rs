@@ -5,10 +5,12 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use arboard::{Clipboard, ImageData};
+use capx_capture::MonitorInfo;
 use capx_sync::{AppConfig, DropItem, MyDayClient};
 use eframe::egui;
 use image::{ImageFormat, RgbaImage};
 
+use crate::placement::{Placement, anchored_on};
 use crate::tray::TrayMsg;
 
 fn mime_from_filename(name: &str) -> &'static str {
@@ -291,13 +293,16 @@ pub struct DropPaletteState {
     thumbs: HashMap<String, egui::TextureHandle>,
     pending_thumbs: HashSet<String>,
     focus_search: bool,
-    positioned: bool,
+    placement: Placement,
+    initial_pos: [f32; 2],
     save_root: PathBuf,
 }
 
 impl DropPaletteState {
-    pub fn open(save_root: PathBuf) -> Self {
+    pub fn open(save_root: PathBuf, monitor: &MonitorInfo) -> Self {
         let (thumb_tx, thumb_rx) = mpsc::channel();
+        let target = anchored_on(monitor, [640.0, 460.0], 0.5, 0.28, 16.0);
+        let (initial_pos, _) = target.logical_guess(monitor);
         let mut s = Self {
             items: Vec::new(),
             query: String::new(),
@@ -310,7 +315,8 @@ impl DropPaletteState {
             thumbs: HashMap::new(),
             pending_thumbs: HashSet::new(),
             focus_search: true,
-            positioned: false,
+            placement: Placement::new(target, false),
+            initial_pos,
             save_root,
         };
         s.refresh();
@@ -468,12 +474,7 @@ impl DropPaletteState {
         });
     }
 
-    pub fn show(
-        &mut self,
-        ctx: &egui::Context,
-        screen_bounds: ([f32; 2], [f32; 2]),
-        tx_main: &mpsc::Sender<TrayMsg>,
-    ) -> PaletteOutcome {
+    pub fn show(&mut self, ctx: &egui::Context, tx_main: &mpsc::Sender<TrayMsg>) -> PaletteOutcome {
         if let Some(rx) = &self.rx
             && let Ok(msg) = rx.try_recv()
         {
@@ -552,21 +553,14 @@ impl DropPaletteState {
         let palette_id = egui::ViewportId::from_hash_of("capx_drop_palette");
         let w = 640.0_f32;
         let h = 460.0_f32;
-        let mon_w = screen_bounds.1[0].max(1280.0);
-        let mon_h = screen_bounds.1[1].max(720.0);
-        let px = ((mon_w - w) * 0.5).max(16.0);
-        let py = ((mon_h - h) * 0.28).max(32.0);
 
-        let mut builder = egui::ViewportBuilder::default()
+        let builder = egui::ViewportBuilder::default()
+            .with_position(self.initial_pos)
             .with_inner_size([w, h])
             .with_visible(true)
             .with_decorations(false)
             .with_transparent(true)
             .with_always_on_top();
-        if !self.positioned {
-            builder = builder.with_position([px, py]);
-            self.positioned = true;
-        }
 
         let mut outcome = PaletteOutcome::Continue;
         let mut trigger_pull: Option<(DropItem, bool, bool)> = None;
@@ -577,6 +571,7 @@ impl DropPaletteState {
         let mut is_hovering_file = false;
 
         ctx.show_viewport_immediate(palette_id, builder, |ui_ctx, _class| {
+            self.placement.tick(ui_ctx);
             if ui_ctx.input(|i| i.key_pressed(egui::Key::Escape) || i.viewport().close_requested())
             {
                 outcome = PaletteOutcome::Close { toast: None };

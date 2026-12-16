@@ -231,10 +231,15 @@ impl MyDayClient {
         if token.trim().is_empty() {
             return Err(SyncError::Unauthenticated);
         }
+        let http = reqwest::blocking::Client::builder()
+            .connect_timeout(std::time::Duration::from_secs(10))
+            .timeout(std::time::Duration::from_secs(30))
+            .build()
+            .unwrap_or_else(|_| reqwest::blocking::Client::new());
         Ok(Self {
             base_url,
             token,
-            http: reqwest::blocking::Client::new(),
+            http,
         })
     }
 

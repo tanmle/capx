@@ -3,7 +3,10 @@ use std::process::Command;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use capx_capture::{RegionRecorder, capture_primary_monitor};
+use capx_capture::{
+    CapturedFrame, MonitorInfo, RegionRecorder, capture_all_monitors, cursor_position,
+    frame_index_at, monitor_at_cursor,
+};
 use capx_sync::{AppConfig, DropItem, updater};
 use eframe::egui;
 use global_hotkey::hotkey::{Code, HotKey, Modifiers};
@@ -16,6 +19,7 @@ use crate::drop_ui::{
     fetch_drops_once,
 };
 use crate::overlay::{CapxOverlayApp, OverlayOutcome};
+use crate::placement::{self, NativeRect};
 use crate::recorder_ui::{
     ActiveRecording, PreviewOutcome, RecordingControlAction, RecordingPreviewState,
 };
@@ -44,8 +48,10 @@ struct PinnedWindow {
 }
 
 struct ResidentTrayApp {
-    _tray: TrayIcon,
-    _hotkey_mgr: GlobalHotKeyManager,
+    _tray: Option<TrayIcon>,
+    _hotkey_mgr: Option<GlobalHotKeyManager>,
+    #[cfg(windows)]
+    _instance_lock: Option<SingleInstanceGuard>,
     autostart_item: CheckMenuItem,
     tx: mpsc::Sender<TrayMsg>,
     rx: mpsc::Receiver<TrayMsg>,
@@ -55,6 +61,9 @@ struct ResidentTrayApp {
     overlay: Option<CapxOverlayApp>,
     overlay_visible: bool,
     overlay_bounds: ([f32; 2], [f32; 2]),
+    captured_frames: Vec<CapturedFrame>,
+    active_frame_idx: usize,
+    active_monitor: MonitorInfo,
 
     // Pinned floating reference windows
     pinned_windows: Vec<PinnedWindow>,
@@ -81,30 +90,49 @@ impl ResidentTrayApp {
         ctx.request_repaint();
     }
 
-    fn trigger_capture(&mut self, ctx: &egui::Context) {
-        let cfg = AppConfig::load_or_default(&AppConfig::default_config_path());
-        if let Ok(frame) = capture_primary_monitor() {
-            let scale = if frame.monitor.scale_factor > 0.0 {
-                frame.monitor.scale_factor
-            } else {
-                1.0
-            };
-            let logical_w = frame.image.width() as f32 / scale;
-            let logical_h = frame.image.height() as f32 / scale;
-            let pos_x = frame.monitor.x as f32 / scale;
-            let pos_y = frame.monitor.y as f32 / scale;
-            self.overlay_bounds = ([pos_x, pos_y], [logical_w, logical_h]);
-
-            if let Some(ov) = &mut self.overlay {
-                ov.reload_frame(ctx, frame, cfg);
-            } else {
-                let mut ov = CapxOverlayApp::new(frame, cfg);
-                ov.ensure_texture(ctx);
-                self.overlay = Some(ov);
-            }
-            self.overlay_visible = true;
-            ctx.request_repaint();
+    fn screen_badge_for(&self, idx: usize) -> Option<String> {
+        let total = self.captured_frames.len();
+        if total <= 1 {
+            return None;
         }
+        let name = &self.captured_frames[idx].monitor.name;
+        Some(format!("Screen {}/{total} · {name}", idx + 1))
+    }
+
+    fn load_overlay_frame(&mut self, ctx: &egui::Context, idx: usize) {
+        let Some(frame) = self.captured_frames.get(idx).cloned() else {
+            return;
+        };
+        let cfg = AppConfig::load_or_default(&AppConfig::default_config_path());
+        self.active_frame_idx = idx;
+        self.active_monitor = frame.monitor.clone();
+        self.overlay_bounds = NativeRect::of_monitor(&frame.monitor).logical_guess(&frame.monitor);
+        let badge = self.screen_badge_for(idx);
+
+        if let Some(ov) = &mut self.overlay {
+            ov.reload_frame(ctx, frame, cfg);
+            ov.set_screen_context(badge);
+        } else {
+            let mut ov = CapxOverlayApp::new(frame, cfg);
+            ov.set_screen_context(badge);
+            ov.ensure_texture(ctx);
+            self.overlay = Some(ov);
+        }
+    }
+
+    fn trigger_capture(&mut self, ctx: &egui::Context) {
+        let cursor = cursor_position();
+        let Ok(frames) = capture_all_monitors() else {
+            return;
+        };
+        let idx = cursor
+            .and_then(|(x, y)| frame_index_at(&frames, x, y))
+            .or_else(|| frames.iter().position(|f| f.monitor.is_primary))
+            .unwrap_or(0);
+        self.captured_frames = frames;
+        self.load_overlay_frame(ctx, idx);
+        self.overlay_visible = true;
+        ctx.request_repaint();
     }
 }
 
@@ -113,8 +141,15 @@ impl eframe::App for ResidentTrayApp {
         while let Ok(msg) = self.rx.try_recv() {
             match msg {
                 TrayMsg::Capture => {
-                    if !self.overlay_visible {
+                    if !self.overlay_visible
+                        || self.overlay.as_ref().is_some_and(CapxOverlayApp::is_pristine)
+                    {
                         self.trigger_capture(ctx);
+                    } else {
+                        let overlay_id = egui::ViewportId::from_hash_of("capx_resident_overlay");
+                        ctx.send_viewport_cmd_to(overlay_id, egui::ViewportCommand::Visible(true));
+                        ctx.send_viewport_cmd_to(overlay_id, egui::ViewportCommand::Focus);
+                        ctx.request_repaint();
                     }
                 }
                 TrayMsg::DropClipboard => {
@@ -126,7 +161,9 @@ impl eframe::App for ResidentTrayApp {
                         let id = egui::ViewportId::from_hash_of("capx_drop_palette");
                         ctx.send_viewport_cmd_to(id, egui::ViewportCommand::Visible(false));
                     } else {
-                        self.drop_palette = Some(DropPaletteState::open(self.save_root.clone()));
+                        let mon = monitor_at_cursor().unwrap_or_else(|| self.active_monitor.clone());
+                        self.active_monitor = mon.clone();
+                        self.drop_palette = Some(DropPaletteState::open(self.save_root.clone(), &mon));
                     }
                     ctx.request_repaint();
                 }
@@ -211,14 +248,37 @@ impl eframe::App for ResidentTrayApp {
                     self.show_toast(ctx, msg, 2800);
                 }
                 TrayMsg::Quit => {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                    return;
+                    self.overlay_visible = false;
+                    self.captured_frames.clear();
+                    if let Some(rec) = self.active_recording.take() {
+                        let _ = rec.recorder.stop();
+                    }
+                    // Drop tray icon & hotkeys explicitly so Windows removes the
+                    // icon immediately instead of leaving a ghost icon behind.
+                    drop(self._hotkey_mgr.take());
+                    drop(self._tray.take());
+                    #[cfg(windows)]
+                    drop(self._instance_lock.take());
+                    std::process::exit(0);
                 }
             }
         }
 
         // 1. Pre-warmed Overlay Viewport (instant show/hide)
         if self.overlay_visible {
+            // Follow the mouse across monitors until the user starts selecting/annotating.
+            if self.captured_frames.len() > 1
+                && self.overlay.as_ref().is_some_and(CapxOverlayApp::is_pristine)
+            {
+                if let Some((cx, cy)) = cursor_position()
+                    && let Some(idx) = frame_index_at(&self.captured_frames, cx, cy)
+                    && idx != self.active_frame_idx
+                {
+                    self.load_overlay_frame(ctx, idx);
+                }
+                ctx.request_repaint_after(Duration::from_millis(60));
+            }
+
             let overlay_id = egui::ViewportId::from_hash_of("capx_resident_overlay");
             let (pos, size) = self.overlay_bounds;
             let builder = egui::ViewportBuilder::default()
@@ -240,8 +300,15 @@ impl eframe::App for ResidentTrayApp {
             });
 
             match close_outcome {
+                Some(OverlayOutcome::SwitchMonitor { step }) if self.captured_frames.len() > 1 => {
+                    let len = self.captured_frames.len() as i32;
+                    let next = (self.active_frame_idx as i32 + step).rem_euclid(len) as usize;
+                    self.load_overlay_frame(ctx, next);
+                    ctx.request_repaint();
+                }
                 Some(OverlayOutcome::Close { toast }) => {
                     self.overlay_visible = false;
+                    self.captured_frames.clear();
                     ctx.send_viewport_cmd_to(overlay_id, egui::ViewportCommand::Visible(false));
                     if let Some(msg) = toast {
                         self.toast = Some((msg, Instant::now() + Duration::from_millis(1800)));
@@ -252,6 +319,7 @@ impl eframe::App for ResidentTrayApp {
                 }
                 Some(OverlayOutcome::Pin { image }) => {
                     self.overlay_visible = false;
+                    self.captured_frames.clear();
                     ctx.send_viewport_cmd_to(overlay_id, egui::ViewportCommand::Visible(false));
                     self.next_pin_id += 1;
                     let pin_id = egui::ViewportId::from_hash_of(format!(
@@ -271,7 +339,8 @@ impl eframe::App for ResidentTrayApp {
                 }
                 Some(OverlayOutcome::StartRecord {
                     region_phys,
-                    region_logical,
+                    region_native,
+                    monitor,
                     scale,
                     monitor_origin,
                     project_slug,
@@ -280,12 +349,16 @@ impl eframe::App for ResidentTrayApp {
                     expires_in_hours,
                 }) => {
                     self.overlay_visible = false;
+                    self.captured_frames.clear();
+                    self.active_monitor = monitor.clone();
                     ctx.send_viewport_cmd_to(overlay_id, egui::ViewportCommand::Visible(false));
                     match RegionRecorder::start(region_phys, 15, monitor_origin, scale) {
                         Ok(recorder) => {
                             self.active_recording = Some(ActiveRecording {
                                 recorder,
-                                region_logical,
+                                region_native,
+                                monitor,
+                                pill_placement: None,
                                 project_slug,
                                 project_name,
                                 remote_project_id,
@@ -371,7 +444,7 @@ impl eframe::App for ResidentTrayApp {
 
         // 1c. Active Screen Recording Pill & Border
         if let Some(mut rec) = self.active_recording.take() {
-            match rec.show(ctx, self.overlay_bounds) {
+            match rec.show(ctx) {
                 RecordingControlAction::Continue => {
                     self.active_recording = Some(rec);
                 }
@@ -420,7 +493,7 @@ impl eframe::App for ResidentTrayApp {
 
         // 1e. Cross-Device Drop Palette
         if let Some(mut palette) = self.drop_palette.take() {
-            match palette.show(ctx, self.overlay_bounds, &self.tx) {
+            match palette.show(ctx, &self.tx) {
                 PaletteOutcome::Continue => {
                     self.drop_palette = Some(palette);
                 }
@@ -443,10 +516,10 @@ impl eframe::App for ResidentTrayApp {
                 let toast_id = egui::ViewportId::from_hash_of("capx_floating_toast");
                 let toast_w = (msg.len() as f32 * 7.5 + 48.0).clamp(190.0, 320.0);
                 let toast_h = 34.0_f32;
-                let mon_w = self.overlay_bounds.1[0].max(1280.0);
-                let tx = (mon_w - toast_w) * 0.5;
+                let toast_target = placement::top_center_on(&self.active_monitor, [toast_w, toast_h], 22.0);
+                let (toast_pos, _) = toast_target.logical_guess(&self.active_monitor);
                 let builder = egui::ViewportBuilder::default()
-                    .with_position([tx, 22.0])
+                    .with_position(toast_pos)
                     .with_inner_size([toast_w, toast_h])
                     .with_visible(true)
                     .with_decorations(false)
@@ -457,6 +530,7 @@ impl eframe::App for ResidentTrayApp {
 
                 ctx.request_repaint_after(Duration::from_millis(50));
                 ctx.show_viewport_immediate(toast_id, builder, |ui_ctx, _class| {
+                    placement::align_viewport(ui_ctx, toast_target, false);
                     egui::CentralPanel::default()
                         .frame(
                             egui::Frame::NONE
@@ -503,6 +577,15 @@ impl eframe::App for ResidentTrayApp {
 }
 
 pub fn run_tray_daemon() -> anyhow::Result<()> {
+    #[cfg(windows)]
+    let instance_lock = match SingleInstanceGuard::acquire() {
+        Some(g) => g,
+        None => {
+            tracing::info!("CapX tray daemon is already running; exiting duplicate instance.");
+            return Ok(());
+        }
+    };
+
     let _ = crate::register_url_protocol();
     let cfg = AppConfig::load_or_default(&AppConfig::default_config_path());
 
@@ -662,9 +745,21 @@ pub fn run_tray_daemon() -> anyhow::Result<()> {
                 }
             });
 
+            let initial_monitor = monitor_at_cursor().unwrap_or(MonitorInfo {
+                id: 0,
+                name: "Primary".to_string(),
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+                scale_factor: 1.0,
+                is_primary: true,
+            });
             Ok(Box::new(ResidentTrayApp {
-                _tray: tray,
-                _hotkey_mgr: hotkey_mgr,
+                _tray: Some(tray),
+                _hotkey_mgr: Some(hotkey_mgr),
+                #[cfg(windows)]
+                _instance_lock: Some(instance_lock),
                 autostart_item,
                 tx,
                 rx,
@@ -672,6 +767,9 @@ pub fn run_tray_daemon() -> anyhow::Result<()> {
                 overlay: None,
                 overlay_visible: false,
                 overlay_bounds: ([0.0, 0.0], [1920.0, 1080.0]),
+                captured_frames: Vec::new(),
+                active_frame_idx: 0,
+                active_monitor: initial_monitor,
                 pinned_windows: Vec::new(),
                 next_pin_id: 0,
                 toast: None,
@@ -798,4 +896,50 @@ pub fn build_app_icon_rgba() -> (Vec<u8>, u32) {
         }
     }
     (rgba, size)
+}
+
+#[cfg(windows)]
+struct SingleInstanceGuard(isize);
+
+#[cfg(windows)]
+impl SingleInstanceGuard {
+    fn acquire() -> Option<Self> {
+        const ERROR_ALREADY_EXISTS: u32 = 183;
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn CreateMutexW(
+                lp_mutex_attributes: *const std::ffi::c_void,
+                b_initial_owner: i32,
+                lp_name: *const u16,
+            ) -> isize;
+            fn GetLastError() -> u32;
+            fn CloseHandle(h_object: isize) -> i32;
+        }
+        let name: Vec<u16> = "Local\\CapX_Tray_SingleInstance\0"
+            .encode_utf16()
+            .collect();
+        let handle = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
+        if handle == 0 {
+            return None;
+        }
+        if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+            unsafe { CloseHandle(handle) };
+            return None;
+        }
+        Some(Self(handle))
+    }
+}
+
+#[cfg(windows)]
+impl Drop for SingleInstanceGuard {
+    fn drop(&mut self) {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn CloseHandle(h_object: isize) -> i32;
+        }
+        if self.0 != 0 {
+            unsafe { CloseHandle(self.0) };
+            self.0 = 0;
+        }
+    }
 }

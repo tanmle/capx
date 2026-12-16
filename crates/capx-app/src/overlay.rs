@@ -3,7 +3,7 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use arboard::{Clipboard, ImageData};
-use capx_capture::CapturedFrame;
+use capx_capture::{CapturedFrame, MonitorInfo};
 use capx_core::{
     Annotation, AnnotationDocument, AnnotationKind, Color, EditCommand, Point, Rect, StrokeStyle,
     skitch_arrow_polygon,
@@ -14,14 +14,20 @@ use capx_sync::{
 };
 use eframe::egui;
 
+use crate::placement::{self, NativeRect};
+
 #[derive(Debug, Clone)]
 pub enum OverlayOutcome {
     Continue,
     Close { toast: Option<String> },
     Pin { image: image::RgbaImage },
+    /// Move the overlay to the next (`step > 0`) or previous screen.
+    SwitchMonitor { step: i32 },
     StartRecord {
         region_phys: Rect,
-        region_logical: Rect,
+        /// Recorded region in OS-native desktop units (absolute, multi-monitor safe).
+        region_native: Rect,
+        monitor: MonitorInfo,
         scale: f32,
         monitor_origin: (i32, i32),
         project_slug: String,
@@ -116,6 +122,15 @@ pub struct CapxOverlayApp {
     status_message: Option<String>,
     shown: bool,
     close_at: Option<Instant>,
+    upload_rx: Option<mpsc::Receiver<Result<String, String>>>,
+
+    // Multi-monitor placement
+    /// Where the overlay window must sit (native desktop units); `None` = free window.
+    target: Option<NativeRect>,
+    /// Frames spent waiting for the window to land before force-showing it.
+    align_wait: u32,
+    /// e.g. "Screen 2/3 · DELL U2720Q" when more than one screen is connected.
+    screen_badge: Option<String>,
 }
 
 impl CapxOverlayApp {
@@ -162,6 +177,10 @@ impl CapxOverlayApp {
             status_message: None,
             shown: false,
             close_at: None,
+            upload_rx: None,
+            target: None,
+            align_wait: 0,
+            screen_badge: None,
         }
     }
 
@@ -323,13 +342,78 @@ impl CapxOverlayApp {
         self.status_message = None;
         self.shown = false;
         self.close_at = None;
+        self.upload_rx = None;
+        self.align_wait = 0;
     }
 
-    fn upload_to_myday(&mut self, scale: f32) -> Option<String> {
+    /// Pins the overlay to the bounds of the monitor its frame came from.
+    /// `screen_badge` is shown in the hint pill when several screens exist.
+    pub fn set_screen_context(&mut self, screen_badge: Option<String>) {
+        self.target = Some(NativeRect::of_monitor(&self.frame.monitor));
+        self.screen_badge = screen_badge;
+    }
+
+    /// True while the user has not started selecting or annotating, i.e. the
+    /// overlay can hop to another screen without losing any work.
+    pub fn is_pristine(&self) -> bool {
+        self.selection.is_none()
+            && self.selecting_anchor.is_none()
+            && self.doc.items().is_empty()
+            && self.pending_text_pos.is_none()
+            && !self.show_project_popup
+            && !self.show_style_popup
+            && !self.show_token_popup
+            && self.close_at.is_none()
+            && self.upload_rx.is_none()
+    }
+
+    /// Image pixels per UI point, derived from how the frame is actually drawn
+    /// (full-window), so it stays correct even if the window's DPI differs
+    /// from the captured monitor's.
+    fn image_scale(&self, ctx: &egui::Context) -> f32 {
+        if self.is_remote_editor {
+            return ctx.pixels_per_point();
+        }
+        let w = ctx.screen_rect().width();
+        if w > 1.0 {
+            self.frame.image.width() as f32 / w
+        } else {
+            ctx.pixels_per_point()
+        }
+    }
+
+    fn start_record_outcome(&self, sel: Rect, scale: f32) -> OverlayOutcome {
+        let active_proj = self.config.registry.active().clone();
+        let region_phys = sel.to_physical(scale);
+        let ppn = self.frame.pixels_per_native().max(0.01);
+        let mon = &self.frame.monitor;
+        let region_native = Rect::new(
+            mon.x as f32 + region_phys.x / ppn,
+            mon.y as f32 + region_phys.y / ppn,
+            region_phys.width / ppn,
+            region_phys.height / ppn,
+        );
+        OverlayOutcome::StartRecord {
+            region_phys,
+            region_native,
+            monitor: mon.clone(),
+            scale,
+            monitor_origin: (mon.x, mon.y),
+            project_slug: active_proj.slug,
+            project_name: active_proj.name,
+            remote_project_id: active_proj.remote_project_id,
+            expires_in_hours: self.expires_in_hours,
+        }
+    }
+
+    fn start_upload_to_myday(&mut self, ctx: &egui::Context, scale: f32) {
+        if self.upload_rx.is_some() {
+            return;
+        }
         let Some(token) = self.config.api_token.clone().filter(|t| !t.trim().is_empty()) else {
             self.show_token_popup = true;
             self.status_message = Some("Please enter your API token to upload".to_string());
-            return None;
+            return;
         };
         let sel = self.selection.unwrap_or_else(|| {
             Rect::new(
@@ -389,41 +473,55 @@ impl CapxOverlayApp {
         )
         .and_then(|img| Ok((img.width(), img.height(), encode_image(&img, ExportFormat::Webp)?)));
 
-        match rendered_res {
-            Ok((w, h, bytes)) => {
-                if let Some(code) = &self.remote_code {
-                    match MyDayClient::new(&self.config.server_url, token).and_then(|c| {
-                        c.update_by_code(code, &bytes, w, h, anns_json_opt.as_deref())
-                    }) {
-                        Ok(updated) => {
-                            if let Ok(mut cb) = Clipboard::new() {
-                                let _ = cb.set_text(updated.share_url.clone());
-                            }
-                            let short_display = updated
-                                .share_url
-                                .trim_start_matches("https://www.")
-                                .trim_start_matches("https://");
-                            return Some(format!("Link copied: {short_display}"));
+        let (w, h, bytes) = match rendered_res {
+            Ok(v) => v,
+            Err(e) => {
+                self.status_message = Some(format!("Render failed: {e}"));
+                return;
+            }
+        };
+
+        let server_url = self.config.server_url.clone();
+        let remote_code = self.remote_code.clone();
+        let config_clone = self.config.clone();
+        let expires_in_hours = self.expires_in_hours;
+        let (tx, rx) = mpsc::channel();
+        self.upload_rx = Some(rx);
+        self.status_message = Some("Uploading...".to_string());
+        let ctx_bg = ctx.clone();
+
+        std::thread::spawn(move || {
+            let res = if let Some(code) = remote_code {
+                MyDayClient::new(&server_url, token)
+                    .and_then(|c| c.update_by_code(&code, &bytes, w, h, anns_json_opt.as_deref()))
+                    .map(|updated| {
+                        if let Ok(mut cb) = Clipboard::new() {
+                            let _ = cb.set_text(updated.share_url.clone());
                         }
-                        Err(e) => self.status_message = Some(format!("Update failed: {e}")),
-                    }
-                    return None;
-                }
-                match save_local_capture(&self.config, &bytes, "webp", w, h, None) {
-                    Ok(rec) => match MyDayClient::new(&self.config.server_url, token).and_then(|c| {
-                        c.upload_screenshot(
-                            &rec,
-                            &bytes,
-                            "image/webp",
-                            base_bytes_opt.as_deref(),
-                            anns_json_opt.as_deref(),
-                            ocr_text_opt.as_deref(),
-                            self.expires_in_hours,
-                        )
-                    }) {
-                        Ok(uploaded) => {
+                        let short_display = updated
+                            .share_url
+                            .trim_start_matches("https://www.")
+                            .trim_start_matches("https://");
+                        format!("Link copied: {short_display}")
+                    })
+                    .map_err(|e| format!("Update failed: {e}"))
+            } else {
+                match save_local_capture(&config_clone, &bytes, "webp", w, h, None) {
+                    Ok(rec) => MyDayClient::new(&server_url, token)
+                        .and_then(|c| {
+                            c.upload_screenshot(
+                                &rec,
+                                &bytes,
+                                "image/webp",
+                                base_bytes_opt.as_deref(),
+                                anns_json_opt.as_deref(),
+                                ocr_text_opt.as_deref(),
+                                expires_in_hours,
+                            )
+                        })
+                        .map(|uploaded| {
                             let _ = update_capture_urls(
-                                &self.config.save_root,
+                                &config_clone.save_root,
                                 rec.id,
                                 &uploaded.id,
                                 &uploaded.share_url,
@@ -436,16 +534,15 @@ impl CapxOverlayApp {
                                 .share_url
                                 .trim_start_matches("https://www.")
                                 .trim_start_matches("https://");
-                            return Some(format!("Link copied: {short_display}"));
-                        }
-                        Err(e) => self.status_message = Some(format!("Upload failed: {e}")),
-                    },
-                    Err(e) => self.status_message = Some(format!("Local save failed: {e}")),
+                            format!("Link copied: {short_display}")
+                        })
+                        .map_err(|e| format!("Upload failed: {e}")),
+                    Err(e) => Err(format!("Local save failed: {e}")),
                 }
-            }
-            Err(e) => self.status_message = Some(format!("Render failed: {e}")),
-        }
-        None
+            };
+            let _ = tx.send(res);
+            ctx_bg.request_repaint();
+        });
     }
 
     fn run_ocr_copy(&mut self, scale: f32) -> Option<String> {
@@ -754,12 +851,50 @@ impl eframe::App for CapxOverlayApp {
 
 impl CapxOverlayApp {
     pub fn render_overlay_ui(&mut self, ctx: &egui::Context) -> OverlayOutcome {
-        let scale = ctx.pixels_per_point();
+        let scale = self.image_scale(ctx);
         let mut outcome = OverlayOutcome::Continue;
 
+        // Keep the window glued to its monitor (handles mixed-DPI hops), and
+        // stay hidden until it has landed so it never flashes on the wrong screen.
+        let aligned = self
+            .target
+            .is_none_or(|t| placement::align_viewport(ctx, t, true));
         if !self.shown {
-            self.shown = true;
-            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            if aligned || self.align_wait >= 24 {
+                self.shown = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            } else {
+                if self.align_wait == 0 {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                }
+                self.align_wait += 1;
+                ctx.request_repaint();
+                return OverlayOutcome::Continue;
+            }
+        }
+
+        if let Some(rx) = &self.upload_rx {
+            match rx.try_recv() {
+                Ok(Ok(msg)) => {
+                    self.upload_rx = None;
+                    return OverlayOutcome::Close { toast: Some(msg) };
+                }
+                Ok(Err(e)) => {
+                    self.upload_rx = None;
+                    self.status_message = Some(e);
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    ctx.request_repaint_after(Duration::from_millis(50));
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.upload_rx = None;
+                }
+            }
+        }
+
+        if ctx.input(|i| i.viewport().close_requested()) {
+            return OverlayOutcome::Close { toast: None };
         }
 
         if let Some(deadline) = self.close_at {
@@ -789,6 +924,16 @@ impl CapxOverlayApp {
                 }
             });
 
+            if self.screen_badge.is_some()
+                && let Some(back) = ctx.input(|i| {
+                    i.key_pressed(egui::Key::Tab).then_some(i.modifiers.shift)
+                })
+            {
+                return OverlayOutcome::SwitchMonitor {
+                    step: if back { -1 } else { 1 },
+                };
+            }
+
             if ctx.input(|i| i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace))
             {
                 self.delete_selected_annotation();
@@ -806,10 +951,8 @@ impl CapxOverlayApp {
             if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::S)) {
                 self.save_local(scale);
             }
-            if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::U))
-                && let Some(msg) = self.upload_to_myday(scale)
-            {
-                return OverlayOutcome::Close { toast: Some(msg) };
+            if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::U)) {
+                self.start_upload_to_myday(ctx, scale);
             }
             if (self.selection.is_none() || self.selecting_anchor.is_some())
                 && ctx.input(|i| !i.modifiers.any() && i.key_pressed(egui::Key::C))
@@ -840,17 +983,7 @@ impl CapxOverlayApp {
             if let Some(sel) = self.selection
                 && ctx.input(|i| !i.modifiers.any() && i.key_pressed(egui::Key::R))
             {
-                let active_proj = self.config.registry.active().clone();
-                return OverlayOutcome::StartRecord {
-                    region_phys: sel.to_physical(scale),
-                    region_logical: sel,
-                    scale,
-                    monitor_origin: (self.frame.monitor.x, self.frame.monitor.y),
-                    project_slug: active_proj.slug,
-                    project_name: active_proj.name,
-                    remote_project_id: active_proj.remote_project_id,
-                    expires_in_hours: self.expires_in_hours,
-                };
+                return self.start_record_outcome(sel, scale);
             }
         }
 
@@ -978,15 +1111,18 @@ impl CapxOverlayApp {
                     }
                 } else {
                     painter.rect_filled(screen_rect, 0.0, egui::Color32::from_black_alpha(110));
-                    // "Select area" hint pill
-                    let hint_pos = egui::pos2(screen_rect.center().x - 125.0, 28.0);
+                    // "Select area" hint pill (+ which screen, when there are several)
+                    let hint_w = if self.screen_badge.is_some() { 300.0 } else { 250.0 };
+                    let hint_h = if self.screen_badge.is_some() { 48.0 } else { 32.0 };
+                    let hint_pos = egui::pos2(screen_rect.center().x - hint_w * 0.5, 28.0);
+                    let hint_rect = egui::Rect::from_min_size(hint_pos, egui::vec2(hint_w, hint_h));
                     painter.rect_filled(
-                        egui::Rect::from_min_size(hint_pos, egui::vec2(250.0, 32.0)),
+                        hint_rect,
                         16.0,
                         egui::Color32::from_rgba_unmultiplied(15, 23, 42, 235),
                     );
                     painter.rect_stroke(
-                        egui::Rect::from_min_size(hint_pos, egui::vec2(250.0, 32.0)),
+                        hint_rect,
                         16.0,
                         egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(51, 65, 85)),
                         egui::StrokeKind::Inside,
@@ -998,6 +1134,15 @@ impl CapxOverlayApp {
                         egui::FontId::proportional(13.0),
                         egui::Color32::WHITE,
                     );
+                    if let Some(badge) = &self.screen_badge {
+                        painter.text(
+                            egui::pos2(screen_rect.center().x, 62.0),
+                            egui::Align2::CENTER_CENTER,
+                            format!("{badge}  •  Tab: next screen"),
+                            egui::FontId::proportional(11.0),
+                            egui::Color32::from_rgb(148, 163, 184),
+                        );
+                    }
                 }
 
                 // 3. Draw committed vector annotations
@@ -1346,20 +1491,11 @@ impl CapxOverlayApp {
                             .on_hover_text("Record GIF / MP4 of selected region (R)")
                             .clicked()
                         {
-                            let active_proj = self.config.registry.active().clone();
-                            outcome = OverlayOutcome::StartRecord {
-                                region_phys: sel.to_physical(scale),
-                                region_logical: sel,
-                                scale,
-                                monitor_origin: (self.frame.monitor.x, self.frame.monitor.y),
-                                project_slug: active_proj.slug,
-                                project_name: active_proj.name,
-                                remote_project_id: active_proj.remote_project_id,
-                                expires_in_hours: self.expires_in_hours,
-                            };
+                            outcome = self.start_record_outcome(sel, scale);
                         }
+                        let upload_label = if self.upload_rx.is_some() { "..." } else { "Upload" };
                         let upload_btn = egui::Button::new(
-                            egui::RichText::new("Upload")
+                            egui::RichText::new(upload_label)
                                 .size(12.5)
                                 .strong()
                                 .color(egui::Color32::WHITE),
@@ -1368,12 +1504,11 @@ impl CapxOverlayApp {
                         .fill(egui::Color32::from_rgb(16, 185, 129))
                         .corner_radius(6.0);
                         if ui
-                            .add(upload_btn)
+                            .add_enabled(self.upload_rx.is_none(), upload_btn)
                             .on_hover_text("Upload to myday.io.vn (Ctrl+U)")
                             .clicked()
-                            && let Some(msg) = self.upload_to_myday(scale)
                         {
-                            outcome = OverlayOutcome::Close { toast: Some(msg) };
+                            self.start_upload_to_myday(ctx, scale);
                         }
                         if vec_icon_btn(ui, VecIcon::Close, false)
                             .on_hover_text("Close (Esc)")
