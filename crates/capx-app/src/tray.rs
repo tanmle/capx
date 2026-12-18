@@ -811,8 +811,115 @@ fn open_folder(path: &std::path::Path) {
 }
 
 fn build_tray_icon() -> anyhow::Result<Icon> {
-    let (rgba, size) = build_app_icon_rgba();
+    let (rgba, size) = build_tray_icon_rgba();
     Ok(Icon::from_rgba(rgba, size, size)?)
+}
+
+/// Renders a crisp, transparent-background 32x32 tray icon (high-contrast crop
+/// frame + Cyan->Emerald diagonal arrow) so it stays sharp on small taskbars.
+fn build_tray_icon_rgba() -> (Vec<u8>, u32) {
+    use tiny_skia::{
+        Color, GradientStop, LineCap, LineJoin, LinearGradient, Paint, PathBuilder, Pixmap, Point,
+        SpreadMode, Stroke, Transform,
+    };
+
+    let size = 32u32;
+    let s = size as f32;
+    let mut pm = Pixmap::new(size, size).unwrap();
+
+    // Subtle dark backing plate inside the crop frame for contrast on light taskbars
+    let mut frame_pb = PathBuilder::new();
+    let (lo, hi, r) = (4.5_f32, 26.5_f32, 3.5_f32);
+    frame_pb.move_to(lo + r, lo);
+    frame_pb.line_to(hi - r, lo);
+    frame_pb.quad_to(hi, lo, hi, lo + r);
+    frame_pb.line_to(hi, hi - r);
+    frame_pb.quad_to(hi, hi, hi - r, hi);
+    frame_pb.line_to(lo + r, hi);
+    frame_pb.quad_to(lo, hi, lo, hi - r);
+    frame_pb.line_to(lo, lo + r);
+    frame_pb.quad_to(lo, lo, lo + r, lo);
+    frame_pb.close();
+    let frame_path = frame_pb.finish().unwrap();
+
+    let mut inner_bg = Paint::default();
+    inner_bg.anti_alias = true;
+    inner_bg.set_color_rgba8(15, 23, 42, 185);
+    pm.fill_path(
+        &frame_path,
+        &inner_bg,
+        tiny_skia::FillRule::Winding,
+        Transform::identity(),
+        None,
+    );
+
+    let mut frame_paint = Paint::default();
+    frame_paint.anti_alias = true;
+    frame_paint.set_color_rgba8(226, 232, 240, 245);
+    pm.stroke_path(
+        &frame_path,
+        &frame_paint,
+        &Stroke {
+            width: 2.6,
+            line_cap: LineCap::Round,
+            line_join: LineJoin::Round,
+            ..Default::default()
+        },
+        Transform::identity(),
+        None,
+    );
+
+    // Glowing Cyan -> Emerald diagonal arrow
+    let mut arrow_paint = Paint::default();
+    arrow_paint.anti_alias = true;
+    arrow_paint.shader = LinearGradient::new(
+        Point::from_xy(7.0, 24.0),
+        Point::from_xy(27.0, 4.0),
+        vec![
+            GradientStop::new(0.0, Color::from_rgba8(34, 211, 238, 255)),
+            GradientStop::new(1.0, Color::from_rgba8(52, 211, 153, 255)),
+        ],
+        SpreadMode::Pad,
+        Transform::identity(),
+    )
+    .unwrap();
+
+    let mut shaft = PathBuilder::new();
+    shaft.move_to(8.5, 23.0);
+    shaft.line_to(25.5, 6.0);
+    let shaft = shaft.finish().unwrap();
+    pm.stroke_path(
+        &shaft,
+        &arrow_paint,
+        &Stroke {
+            width: 3.2,
+            line_cap: LineCap::Round,
+            ..Default::default()
+        },
+        Transform::identity(),
+        None,
+    );
+
+    let mut head = PathBuilder::new();
+    head.move_to(16.5, 6.0);
+    head.line_to(25.5, 6.0);
+    head.line_to(25.5, 15.0);
+    let head = head.finish().unwrap();
+    pm.stroke_path(
+        &head,
+        &arrow_paint,
+        &Stroke {
+            width: 3.2,
+            line_cap: LineCap::Round,
+            line_join: LineJoin::Round,
+            ..Default::default()
+        },
+        Transform::identity(),
+        None,
+    );
+
+    let _ = s;
+    (pm.take(), size)
 }
 
 fn install_unicode_font(ctx: &egui::Context) {
@@ -855,47 +962,12 @@ fn install_unicode_font(ctx: &egui::Context) {
 }
 
 pub fn build_app_icon_rgba() -> (Vec<u8>, u32) {
-    let size = 64u32;
-    let mut rgba = vec![0u8; (size * size * 4) as usize];
-    let center = (size as f32 - 1.0) * 0.5;
-    let corner_r = 14.0_f32;
-
-    for y in 0..size {
-        for x in 0..size {
-            let fx = x as f32;
-            let fy = y as f32;
-            let idx = ((y * size + x) * 4) as usize;
-
-            let cx = fx.clamp(corner_r, size as f32 - 1.0 - corner_r);
-            let cy = fy.clamp(corner_r, size as f32 - 1.0 - corner_r);
-            let dist_corner = ((fx - cx).powi(2) + (fy - cy).powi(2)).sqrt();
-            if dist_corner > corner_r {
-                continue;
-            }
-
-            let in_pad = fx >= 13.0 && fx <= 50.0 && fy >= 13.0 && fy <= 50.0;
-            let on_edge = fx <= 18.0 || fx >= 45.0 || fy <= 18.0 || fy >= 45.0;
-            let in_arm = (fx <= 26.0 || fx >= 37.0) && (fy <= 26.0 || fy >= 37.0);
-            let is_bracket = in_pad && on_edge && in_arm;
-
-            let dist_center = ((fx - center).powi(2) + (fy - center).powi(2)).sqrt();
-            let is_lens = dist_center <= 7.5;
-
-            if is_bracket || is_lens {
-                let t = ((fx + fy) / (size as f32 * 2.0)).clamp(0.0, 1.0);
-                rgba[idx] = (129.0 + (34.0 - 129.0) * t) as u8;
-                rgba[idx + 1] = (140.0 + (197.0 - 140.0) * t) as u8;
-                rgba[idx + 2] = (248.0 + (94.0 - 248.0) * t) as u8;
-                rgba[idx + 3] = 255;
-            } else {
-                rgba[idx] = 15;
-                rgba[idx + 1] = 23;
-                rgba[idx + 2] = 42;
-                rgba[idx + 3] = 248;
-            }
-        }
-    }
-    (rgba, size)
+    const ICON_PNG: &[u8] = include_bytes!("../assets/capx-icon.png");
+    let img = image::load_from_memory(ICON_PNG)
+        .expect("embedded capx-icon.png must decode")
+        .into_rgba8();
+    let (w, h) = img.dimensions();
+    (img.into_raw(), w.max(h))
 }
 
 #[cfg(windows)]

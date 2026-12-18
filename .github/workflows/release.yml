@@ -101,6 +101,16 @@ jobs:
           cp dist/CapX-macos-universal dmg_stage/CapX.app/Contents/MacOS/capx
           shasum -a 256 dist/CapX-macos-universal | awk '{print $1}' | tr -d '\n' > dist/macos.sha256
 
+          mkdir -p CapX.iconset
+          for sz in 16 32 128 256 512; do
+            sips -z $sz $sz crates/capx-app/assets/capx-icon.png --out CapX.iconset/icon_${sz}x${sz}.png >/dev/null
+            sz2=$((sz * 2))
+            if [ $sz2 -le 512 ]; then
+              sips -z $sz2 $sz2 crates/capx-app/assets/capx-icon.png --out CapX.iconset/icon_${sz}x${sz}@2x.png >/dev/null
+            fi
+          done
+          iconutil -c icns CapX.iconset -o dmg_stage/CapX.app/Contents/Resources/CapX.icns
+
           cat <<'EOF' > dmg_stage/CapX.app/Contents/Info.plist
           <?xml version="1.0" encoding="UTF-8"?>
           <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -114,6 +124,8 @@ jobs:
             <string>vn.myday.capx</string>
             <key>CFBundleExecutable</key>
             <string>capx</string>
+            <key>CFBundleIconFile</key>
+            <string>CapX</string>
             <key>CFBundlePackageType</key>
             <string>APPL</string>
             <key>CFBundleShortVersionString</key>
