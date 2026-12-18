@@ -34,6 +34,7 @@ pub enum TrayMsg {
     OpenSettings,
     ToggleAutostart,
     CheckUpdate,
+    Relaunch(PathBuf),
     Toast(String),
     Quit,
 }
@@ -222,11 +223,8 @@ impl eframe::App for ResidentTrayApp {
                                 )));
                                 ctx_bg.request_repaint();
                                 match updater::apply_self_update(&avail.url, &avail.sha256) {
-                                    Ok(_) => {
-                                        let _ = tx.send(TrayMsg::Toast(format!(
-                                            "Updated to v{} - restart CapX",
-                                            avail.version
-                                        )));
+                                    Ok(exe_path) => {
+                                        let _ = tx.send(TrayMsg::Relaunch(exe_path));
                                     }
                                     Err(e) => {
                                         let _ = tx.send(TrayMsg::Toast(format!(
@@ -243,6 +241,19 @@ impl eframe::App for ResidentTrayApp {
                         }
                         ctx_bg.request_repaint();
                     });
+                }
+                TrayMsg::Relaunch(exe_path) => {
+                    self.overlay_visible = false;
+                    self.captured_frames.clear();
+                    if let Some(rec) = self.active_recording.take() {
+                        let _ = rec.recorder.stop();
+                    }
+                    drop(self._hotkey_mgr.take());
+                    drop(self._tray.take());
+                    #[cfg(windows)]
+                    drop(self._instance_lock.take());
+                    let _ = Command::new(&exe_path).spawn();
+                    std::process::exit(0);
                 }
                 TrayMsg::Toast(msg) => {
                     self.show_toast(ctx, msg, 2800);
@@ -587,6 +598,7 @@ pub fn run_tray_daemon() -> anyhow::Result<()> {
     };
 
     let _ = crate::register_url_protocol();
+    updater::cleanup_old_binary();
     let cfg = AppConfig::load_or_default(&AppConfig::default_config_path());
 
     let menu = Menu::new();

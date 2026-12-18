@@ -57,6 +57,8 @@ pub fn is_newer_version(current: &str, candidate: &str) -> bool {
 pub fn check_for_update(current_version: &str) -> Result<Option<AvailableUpdate>, SyncError> {
     let client = reqwest::blocking::Client::builder()
         .user_agent("capx-updater")
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .timeout(std::time::Duration::from_secs(20))
         .build()?;
     let resp = client.get(LATEST_MANIFEST_URL).send()?;
     if !resp.status().is_success() {
@@ -87,6 +89,8 @@ pub fn check_for_update(current_version: &str) -> Result<Option<AvailableUpdate>
 pub fn apply_self_update(url: &str, expected_sha256: &str) -> Result<PathBuf, SyncError> {
     let client = reqwest::blocking::Client::builder()
         .user_agent("capx-updater")
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .timeout(std::time::Duration::from_secs(90))
         .build()?;
     let resp = client.get(url).send()?;
     if !resp.status().is_success() {
@@ -134,6 +138,18 @@ pub fn apply_self_update(url: &str, expected_sha256: &str) -> Result<PathBuf, Sy
     }
 
     Ok(exe_path)
+}
+
+/// Removes any leftover `.exe.old` / `.new` file from a previous self-update.
+pub fn cleanup_old_binary() {
+    let Ok(exe_path) = std::env::current_exe() else {
+        return;
+    };
+    let _ = fs::remove_file(exe_path.with_extension("new"));
+    #[cfg(windows)]
+    {
+        let _ = fs::remove_file(exe_path.with_extension("exe.old"));
+    }
 }
 
 #[cfg(test)]

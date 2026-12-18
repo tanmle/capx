@@ -60,13 +60,28 @@ jobs:
       - name: Build Windows release binary
         run: cargo build --release -p capx-app
 
-      - name: Prepare Windows artifact & checksum
+      - name: Prepare Windows artifacts & checksum
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           Copy-Item "target/release/capx.exe" "dist/CapX-windows-x64-portable.exe"
           $hash = (Get-FileHash "dist/CapX-windows-x64-portable.exe" -Algorithm SHA256).Hash.ToLower()
           $hash | Out-File -FilePath "dist/windows.sha256" -Encoding ascii -NoNewline
+
+          $cargoToml = Get-Content "Cargo.toml" -Raw
+          $appVer = if ($cargoToml -match 'version\s*=\s*"([^"]+)"') { $Matches[1] } else { "0.6.2" }
+
+          $iscc = (Get-Command iscc.exe -ErrorAction SilentlyContinue).Source
+          if (-not $iscc) {
+            $cand = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+            if (Test-Path $cand) { $iscc = $cand }
+          }
+          if (-not $iscc) {
+            choco install innosetup -y --no-progress | Out-Null
+            $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          }
+          & $iscc "/DMyAppVersion=$appVer" "installer/windows/capx.iss"
+          Copy-Item "installer/windows/Output/CapX-windows-x64-setup.exe" "dist/CapX-windows-x64-setup.exe"
 
       - name: Upload Windows artifact
         uses: actions/upload-artifact@v4
