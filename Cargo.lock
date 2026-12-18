@@ -465,7 +465,7 @@ dependencies = [
 
 [[package]]
 name = "capx-app"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "anyhow",
  "arboard",
@@ -481,6 +481,7 @@ dependencies = [
  "image",
  "reqwest",
  "serde_json",
+ "tiny-skia",
  "tracing",
  "tracing-subscriber",
  "tray-icon",
@@ -489,7 +490,7 @@ dependencies = [
 
 [[package]]
 name = "capx-capture"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "capx-core",
  "image",
@@ -499,7 +500,7 @@ dependencies = [
 
 [[package]]
 name = "capx-core"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "chrono",
  "serde",
@@ -508,7 +509,7 @@ dependencies = [
 
 [[package]]
 name = "capx-ocr"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "capx-core",
  "image",
@@ -518,7 +519,7 @@ dependencies = [
 
 [[package]]
 name = "capx-render"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "ab_glyph",
  "capx-capture",
@@ -530,7 +531,7 @@ dependencies = [
 
 [[package]]
 name = "capx-sync"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "capx-core",
  "chrono",
