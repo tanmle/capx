@@ -465,7 +465,7 @@ dependencies = [
 
 [[package]]
 name = "capx-app"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "anyhow",
  "arboard",
@@ -490,7 +490,7 @@ dependencies = [
 
 [[package]]
 name = "capx-capture"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "capx-core",
  "image",
@@ -500,7 +500,7 @@ dependencies = [
 
 [[package]]
 name = "capx-core"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "chrono",
  "serde",
@@ -509,7 +509,7 @@ dependencies = [
 
 [[package]]
 name = "capx-ocr"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "capx-core",
  "image",
@@ -519,7 +519,7 @@ dependencies = [
 
 [[package]]
 name = "capx-render"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "ab_glyph",
  "capx-capture",
@@ -531,7 +531,7 @@ dependencies = [
 
 [[package]]
 name = "capx-sync"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "capx-core",
  "chrono",
