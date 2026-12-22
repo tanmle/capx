@@ -16,7 +16,6 @@ use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, 
 
 use crate::drop_ui::{
     DropPaletteState, PaletteOutcome, current_device_name, drop_clipboard_in_background,
-    fetch_drops_once,
 };
 use crate::overlay::{CapxOverlayApp, OverlayOutcome};
 use crate::placement::{self, NativeRect};
@@ -748,12 +747,35 @@ pub fn run_tray_daemon() -> anyhow::Result<()> {
             let ctx4 = cc.egui_ctx.clone();
             let tx4 = tx.clone();
             std::thread::spawn(move || {
+                let mut cached_client: Option<(String, String, capx_sync::MyDayClient)> = None;
+                let mut last_sig: Option<(Option<String>, usize)> = None;
                 loop {
-                    if let Some(items) = fetch_drops_once() {
-                        let _ = tx4.send(TrayMsg::DropsSynced(items));
-                        ctx4.request_repaint();
+                    let cfg = AppConfig::load_or_default(&AppConfig::default_config_path());
+                    let token_opt = cfg.api_token.clone().filter(|t| !t.trim().is_empty());
+                    if let Some(token) = token_opt {
+                        let need_rebuild = cached_client
+                            .as_ref()
+                            .is_none_or(|(u, t, _)| u != &cfg.server_url || t != &token);
+                        if need_rebuild {
+                            cached_client = capx_sync::MyDayClient::new(&cfg.server_url, &token)
+                                .ok()
+                                .map(|c| (cfg.server_url.clone(), token, c));
+                        }
+                        if let Some((_, _, client)) = &cached_client
+                            && let Ok(items) = client.list_drops(30)
+                        {
+                            let sig = (items.first().map(|d| d.id.clone()), items.len());
+                            if last_sig.as_ref() != Some(&sig) {
+                                last_sig = Some(sig);
+                                let _ = tx4.send(TrayMsg::DropsSynced(items));
+                                ctx4.request_repaint();
+                            }
+                        }
+                        std::thread::sleep(Duration::from_secs(10));
+                    } else {
+                        cached_client = None;
+                        std::thread::sleep(Duration::from_secs(15));
                     }
-                    std::thread::sleep(Duration::from_millis(2500));
                 }
             });
 

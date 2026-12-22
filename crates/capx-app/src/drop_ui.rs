@@ -266,10 +266,6 @@ pub fn drop_clipboard_in_background(tx: mpsc::Sender<TrayMsg>, ctx: egui::Contex
     });
 }
 
-pub fn fetch_drops_once() -> Option<Vec<DropItem>> {
-    make_client().ok()?.list_drops(30).ok()
-}
-
 pub enum PaletteOutcome {
     Continue,
     Close { toast: Option<String> },
