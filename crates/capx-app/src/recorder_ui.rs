@@ -460,7 +460,7 @@ impl RecordingPreviewState {
             if !valid_indices.is_empty() && self.texture.is_none() {
                 let frame_idx = valid_indices[self.play_idx % valid_indices.len()];
                 let frame = &self.session.frames[frame_idx];
-                let mut img = frame.image.clone();
+                let mut img = frame.image();
                 if self.show_ripples && !self.session.clicks.is_empty() {
                     apply_click_ripples(&mut img, frame.time_ms, &self.session.clicks, 1.0, 1.0);
                 }

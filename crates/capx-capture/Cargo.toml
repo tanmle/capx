@@ -7,5 +7,15 @@ license.workspace = true
 [dependencies]
 capx-core = { path = "../capx-core" }
 image.workspace = true
+lz4_flex.workspace = true
 thiserror.workspace = true
 xcap.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+] }

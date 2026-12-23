@@ -4,6 +4,7 @@ use std::time::{Duration, Instant};
 
 use arboard::{Clipboard, ImageData};
 use capx_capture::{CapturedFrame, MonitorInfo};
+use std::sync::Arc;
 use capx_core::{
     Annotation, AnnotationDocument, AnnotationKind, Color, EditCommand, Point, Rect, StrokeStyle,
     skitch_arrow_polygon,
@@ -14,6 +15,7 @@ use capx_sync::{
 };
 use eframe::egui;
 
+use crate::capture_worker::Shot;
 use crate::placement::{self, NativeRect};
 
 #[derive(Debug, Clone)]
@@ -73,8 +75,19 @@ enum AnnHandle {
     BL,
 }
 
+/// Result of a background job started from the overlay.
+enum JobDone {
+    /// Finished: close the overlay and show this toast.
+    Toast(String),
+    /// Failed or found nothing: stay open and show this status.
+    Status(String),
+    /// Sensitive regions to pixelate, in logical overlay coordinates.
+    PiiBoxes(Vec<Rect>),
+}
+
 pub struct CapxOverlayApp {
-    frame: CapturedFrame,
+    frame: Arc<CapturedFrame>,
+    texture_image: Arc<egui::ColorImage>,
     texture: Option<egui::TextureHandle>,
     config: AppConfig,
     doc: AnnotationDocument,
@@ -122,7 +135,8 @@ pub struct CapxOverlayApp {
     status_message: Option<String>,
     shown: bool,
     close_at: Option<Instant>,
-    upload_rx: Option<mpsc::Receiver<Result<String, String>>>,
+    /// The one slow job (upload, OCR, PII scan) running off the UI thread.
+    job_rx: Option<mpsc::Receiver<JobDone>>,
 
     // Multi-monitor placement
     /// Where the overlay window must sit (native desktop units); `None` = free window.
@@ -134,11 +148,12 @@ pub struct CapxOverlayApp {
 }
 
 impl CapxOverlayApp {
-    pub fn new(frame: CapturedFrame, config: AppConfig) -> Self {
+    pub fn new(shot: Shot, config: AppConfig) -> Self {
         let server_input = config.server_url.clone();
         let token_input = config.api_token.clone().unwrap_or_default();
         Self {
-            frame,
+            frame: shot.frame,
+            texture_image: shot.texture,
             texture: None,
             config,
             doc: AnnotationDocument::new(),
@@ -177,7 +192,7 @@ impl CapxOverlayApp {
             status_message: None,
             shown: false,
             close_at: None,
-            upload_rx: None,
+            job_rx: None,
             target: None,
             align_wait: 0,
             screen_badge: None,
@@ -185,12 +200,12 @@ impl CapxOverlayApp {
     }
 
     pub fn with_remote_bundle(
-        frame: CapturedFrame,
+        shot: Shot,
         config: AppConfig,
         annotations: Vec<Annotation>,
         remote_code: Option<String>,
     ) -> Self {
-        let mut app = Self::new(frame, config);
+        let mut app = Self::new(shot, config);
         app.select_full_on_first_frame = true;
         app.is_remote_editor = true;
         app.remote_code = remote_code.clone();
@@ -224,10 +239,11 @@ impl CapxOverlayApp {
 
     pub fn ensure_texture(&mut self, ctx: &egui::Context) -> &egui::TextureHandle {
         self.texture.get_or_insert_with(|| {
-            let size = [self.frame.image.width() as usize, self.frame.image.height() as usize];
-            let color_image =
-                egui::ColorImage::from_rgba_unmultiplied(size, self.frame.image.as_raw());
-            ctx.load_texture("captured_screen", color_image, egui::TextureOptions::NEAREST)
+            ctx.load_texture(
+                "captured_screen",
+                egui::ImageData::Color(Arc::clone(&self.texture_image)),
+                egui::TextureOptions::NEAREST,
+            )
         })
     }
 
@@ -308,19 +324,15 @@ impl CapxOverlayApp {
         }
     }
 
-    pub fn reload_frame(&mut self, ctx: &egui::Context, frame: CapturedFrame, config: AppConfig) {
-        let size = [frame.image.width() as usize, frame.image.height() as usize];
-        let color_image = egui::ColorImage::from_rgba_unmultiplied(size, frame.image.as_raw());
+    pub fn reload_frame(&mut self, shot: Shot, config: AppConfig) {
         if let Some(tex) = &mut self.texture {
-            tex.set(color_image, egui::TextureOptions::NEAREST);
-        } else {
-            self.texture = Some(ctx.load_texture(
-                "captured_screen",
-                color_image,
+            tex.set(
+                egui::ImageData::Color(Arc::clone(&shot.texture)),
                 egui::TextureOptions::NEAREST,
-            ));
+            );
         }
-        self.frame = frame;
+        self.frame = shot.frame;
+        self.texture_image = shot.texture;
         self.config = config;
         self.doc.clear();
         self.selection = None;
@@ -342,7 +354,7 @@ impl CapxOverlayApp {
         self.status_message = None;
         self.shown = false;
         self.close_at = None;
-        self.upload_rx = None;
+        self.job_rx = None;
         self.align_wait = 0;
     }
 
@@ -351,6 +363,11 @@ impl CapxOverlayApp {
     pub fn set_screen_context(&mut self, screen_badge: Option<String>) {
         self.target = Some(NativeRect::of_monitor(&self.frame.monitor));
         self.screen_badge = screen_badge;
+    }
+
+    /// True once the window has been told to appear on its screen.
+    pub fn is_shown(&self) -> bool {
+        self.shown
     }
 
     /// True while the user has not started selecting or annotating, i.e. the
@@ -364,7 +381,7 @@ impl CapxOverlayApp {
             && !self.show_style_popup
             && !self.show_token_popup
             && self.close_at.is_none()
-            && self.upload_rx.is_none()
+            && self.job_rx.is_none()
     }
 
     /// Image pixels per UI point, derived from how the frame is actually drawn
@@ -407,7 +424,7 @@ impl CapxOverlayApp {
     }
 
     fn start_upload_to_myday(&mut self, ctx: &egui::Context, scale: f32) {
-        if self.upload_rx.is_some() {
+        if self.job_rx.is_some() {
             return;
         }
         let Some(token) = self.config.api_token.clone().filter(|t| !t.trim().is_empty()) else {
@@ -439,11 +456,6 @@ impl CapxOverlayApp {
             scale
         };
         let base_cropped = self.frame.crop(phys_rect);
-        let base_bytes_opt = if !self.doc.items().is_empty() {
-            encode_image(&base_cropped, ExportFormat::Webp).ok()
-        } else {
-            None
-        };
         let offset = Point::new(phys_rect.x, phys_rect.y);
         let local_phys_anns: Vec<Annotation> = self
             .doc
@@ -455,42 +467,50 @@ impl CapxOverlayApp {
                 s
             })
             .collect();
-        let anns_json_opt = if !local_phys_anns.is_empty() {
-            serde_json::to_string(&local_phys_anns).ok()
-        } else {
-            None
-        };
-        let ocr_text_opt = capx_ocr::recognize_rgba(&base_cropped)
-            .ok()
-            .map(|r| r.full_text)
-            .filter(|t| !t.trim().is_empty());
-
-        let rendered_res = render_composite(
-            &base_cropped,
-            &local_phys_anns,
-            Point::new(0.0, 0.0),
-            &self.beautify,
-        )
-        .and_then(|img| Ok((img.width(), img.height(), encode_image(&img, ExportFormat::Webp)?)));
-
-        let (w, h, bytes) = match rendered_res {
-            Ok(v) => v,
-            Err(e) => {
-                self.status_message = Some(format!("Render failed: {e}"));
-                return;
-            }
-        };
+        let beautify = self.beautify.clone();
 
         let server_url = self.config.server_url.clone();
         let remote_code = self.remote_code.clone();
         let config_clone = self.config.clone();
         let expires_in_hours = self.expires_in_hours;
         let (tx, rx) = mpsc::channel();
-        self.upload_rx = Some(rx);
+        self.job_rx = Some(rx);
         self.status_message = Some("Uploading...".to_string());
         let ctx_bg = ctx.clone();
 
         std::thread::spawn(move || {
+            let done = |res: Result<String, String>| {
+                let _ = tx.send(match res {
+                    Ok(msg) => JobDone::Toast(msg),
+                    Err(msg) => JobDone::Status(msg),
+                });
+                ctx_bg.request_repaint();
+            };
+            let has_annotations = !local_phys_anns.is_empty();
+            let base_bytes_opt = has_annotations
+                .then(|| encode_image(&base_cropped, ExportFormat::Webp).ok())
+                .flatten();
+            let anns_json_opt = has_annotations
+                .then(|| serde_json::to_string(&local_phys_anns).ok())
+                .flatten();
+            let ocr_text_opt = capx_ocr::recognize_rgba(&base_cropped)
+                .ok()
+                .map(|r| r.full_text)
+                .filter(|t| !t.trim().is_empty());
+            let rendered = render_composite(
+                &base_cropped,
+                &local_phys_anns,
+                Point::new(0.0, 0.0),
+                &beautify,
+            )
+            .and_then(|img| {
+                Ok((img.width(), img.height(), encode_image(&img, ExportFormat::Webp)?))
+            });
+            let (w, h, bytes) = match rendered {
+                Ok(v) => v,
+                Err(e) => return done(Err(format!("Render failed: {e}"))),
+            };
+
             let res = if let Some(code) = remote_code {
                 MyDayClient::new(&server_url, token)
                     .and_then(|c| c.update_by_code(&code, &bytes, w, h, anns_json_opt.as_deref()))
@@ -540,36 +560,60 @@ impl CapxOverlayApp {
                     Err(e) => Err(format!("Local save failed: {e}")),
                 }
             };
-            let _ = tx.send(res);
+            done(res);
+        });
+    }
+
+    /// Runs `job` on its own thread; its result is picked up by the next frames.
+    fn start_job(
+        &mut self,
+        ctx: &egui::Context,
+        status: &str,
+        job: impl FnOnce() -> JobDone + Send + 'static,
+    ) {
+        let (tx, rx) = mpsc::channel();
+        self.job_rx = Some(rx);
+        self.status_message = Some(status.to_string());
+        let ctx_bg = ctx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(job());
             ctx_bg.request_repaint();
         });
     }
 
-    fn run_ocr_copy(&mut self, scale: f32) -> Option<String> {
-        match self
-            .render_selected_region(scale)
-            .and_then(|img| capx_ocr::recognize_rgba(&img).map_err(|e| anyhow::anyhow!("{e}")))
-        {
-            Ok(res) => {
-                let text = res.full_text.trim().to_string();
-                if text.is_empty() {
-                    self.status_message = Some("No text detected in selection".to_string());
-                    None
-                } else {
-                    if let Ok(mut cb) = Clipboard::new() {
-                        let _ = cb.set_text(text.clone());
-                    }
-                    Some(format!("Copied {} chars (OCR)", text.chars().count()))
-                }
-            }
+    fn start_ocr_copy(&mut self, ctx: &egui::Context, scale: f32) {
+        if self.job_rx.is_some() {
+            return;
+        }
+        let img = match self.render_selected_region(scale) {
+            Ok(img) => img,
             Err(e) => {
                 self.status_message = Some(format!("OCR failed: {e}"));
-                None
+                return;
             }
-        }
+        };
+        self.start_job(ctx, "Reading text...", move || {
+            match capx_ocr::recognize_rgba(&img) {
+                Ok(res) => {
+                    let text = res.full_text.trim().to_string();
+                    if text.is_empty() {
+                        return JobDone::Status("No text detected in selection".to_string());
+                    }
+                    let chars = text.chars().count();
+                    if let Ok(mut cb) = Clipboard::new() {
+                        let _ = cb.set_text(text);
+                    }
+                    JobDone::Toast(format!("Copied {chars} chars (OCR)"))
+                }
+                Err(e) => JobDone::Status(format!("OCR failed: {e}")),
+            }
+        });
     }
 
-    fn run_auto_redact_pii(&mut self, scale: f32) {
+    fn start_auto_redact_pii(&mut self, ctx: &egui::Context, scale: f32) {
+        if self.job_rx.is_some() {
+            return;
+        }
         let sel = self.selection.unwrap_or_else(|| {
             Rect::new(
                 0.0,
@@ -578,36 +622,44 @@ impl CapxOverlayApp {
                 self.frame.image.height() as f32 / scale,
             )
         });
-        let phys_rect = sel.to_physical(scale);
-        let cropped = self.frame.crop(phys_rect);
-        match capx_ocr::recognize_rgba(&cropped) {
-            Ok(res) => {
-                let pii_boxes = capx_ocr::detect_pii_boxes(&res.words);
-                if pii_boxes.is_empty() {
-                    self.status_message = Some("No PII/secrets detected".to_string());
-                    return;
-                }
-                let inv = if scale > 0.0 { 1.0 / scale } else { 1.0 };
-                let count = pii_boxes.len();
-                for b in pii_boxes {
-                    let logical = Rect::new(
-                        sel.x + b.x * inv,
-                        sel.y + b.y * inv,
-                        b.width * inv,
-                        b.height * inv,
-                    );
-                    self.doc.apply(EditCommand::Add(Annotation::new(
-                        AnnotationKind::Pixelate {
-                            rect: logical,
-                            block_size: 12,
-                        },
-                        StrokeStyle::default(),
-                    )));
-                }
-                self.status_message = Some(format!("Masked {count} sensitive items"));
+        let cropped = self.frame.crop(sel.to_physical(scale));
+        let inv = if scale > 0.0 { 1.0 / scale } else { 1.0 };
+        self.start_job(ctx, "Scanning for sensitive text...", move || {
+            match capx_ocr::recognize_rgba(&cropped) {
+                Ok(res) => JobDone::PiiBoxes(
+                    capx_ocr::detect_pii_boxes(&res.words)
+                        .into_iter()
+                        .map(|b| {
+                            Rect::new(
+                                sel.x + b.x * inv,
+                                sel.y + b.y * inv,
+                                b.width * inv,
+                                b.height * inv,
+                            )
+                        })
+                        .collect(),
+                ),
+                Err(e) => JobDone::Status(format!("PII scan failed: {e}")),
             }
-            Err(e) => self.status_message = Some(format!("PII scan failed: {e}")),
+        });
+    }
+
+    fn pixelate_pii(&mut self, boxes: Vec<Rect>) {
+        if boxes.is_empty() {
+            self.status_message = Some("No PII/secrets detected".to_string());
+            return;
         }
+        let count = boxes.len();
+        for rect in boxes {
+            self.doc.apply(EditCommand::Add(Annotation::new(
+                AnnotationKind::Pixelate {
+                    rect,
+                    block_size: 12,
+                },
+                StrokeStyle::default(),
+            )));
+        }
+        self.status_message = Some(format!("Masked {count} sensitive items"));
     }
 
     fn build_preview_annotation(&self) -> Option<Annotation> {
@@ -874,21 +926,25 @@ impl CapxOverlayApp {
             }
         }
 
-        if let Some(rx) = &self.upload_rx {
+        if let Some(rx) = &self.job_rx {
             match rx.try_recv() {
-                Ok(Ok(msg)) => {
-                    self.upload_rx = None;
+                Ok(JobDone::Toast(msg)) => {
+                    self.job_rx = None;
                     return OverlayOutcome::Close { toast: Some(msg) };
                 }
-                Ok(Err(e)) => {
-                    self.upload_rx = None;
-                    self.status_message = Some(e);
+                Ok(JobDone::Status(msg)) => {
+                    self.job_rx = None;
+                    self.status_message = Some(msg);
+                }
+                Ok(JobDone::PiiBoxes(boxes)) => {
+                    self.job_rx = None;
+                    self.pixelate_pii(boxes);
                 }
                 Err(mpsc::TryRecvError::Empty) => {
                     ctx.request_repaint_after(Duration::from_millis(50));
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
-                    self.upload_rx = None;
+                    self.job_rx = None;
                 }
             }
         }
@@ -970,9 +1026,8 @@ impl CapxOverlayApp {
             }
             if self.selection.is_some()
                 && ctx.input(|i| !i.modifiers.any() && i.key_pressed(egui::Key::O))
-                && let Some(msg) = self.run_ocr_copy(scale)
             {
-                return OverlayOutcome::Close { toast: Some(msg) };
+                self.start_ocr_copy(ctx, scale);
             }
             if self.selection.is_some()
                 && ctx.input(|i| !i.modifiers.any() && i.key_pressed(egui::Key::P))
@@ -1470,15 +1525,14 @@ impl CapxOverlayApp {
                         if dark_pill_btn(ui, "OCR", false)
                             .on_hover_text("Extract & copy text offline (O)")
                             .clicked()
-                            && let Some(msg) = self.run_ocr_copy(scale)
                         {
-                            outcome = OverlayOutcome::Close { toast: Some(msg) };
+                            self.start_ocr_copy(ctx, scale);
                         }
                         if dark_pill_btn(ui, "PII", false)
                             .on_hover_text("Auto-redact emails, API keys & phones")
                             .clicked()
                         {
-                            self.run_auto_redact_pii(scale);
+                            self.start_auto_redact_pii(ctx, scale);
                         }
                         if dark_pill_btn(ui, "Pin", false)
                             .on_hover_text("Pin floating window on screen (P)")
@@ -1493,7 +1547,7 @@ impl CapxOverlayApp {
                         {
                             outcome = self.start_record_outcome(sel, scale);
                         }
-                        let upload_label = if self.upload_rx.is_some() { "..." } else { "Upload" };
+                        let upload_label = if self.job_rx.is_some() { "..." } else { "Upload" };
                         let upload_btn = egui::Button::new(
                             egui::RichText::new(upload_label)
                                 .size(12.5)
@@ -1504,7 +1558,7 @@ impl CapxOverlayApp {
                         .fill(egui::Color32::from_rgb(16, 185, 129))
                         .corner_radius(6.0);
                         if ui
-                            .add_enabled(self.upload_rx.is_none(), upload_btn)
+                            .add_enabled(self.job_rx.is_none(), upload_btn)
                             .on_hover_text("Upload to myday.io.vn (Ctrl+U)")
                             .clicked()
                         {

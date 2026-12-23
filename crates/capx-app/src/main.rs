@@ -1,6 +1,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod autostart;
+mod capture_worker;
+mod cloak;
 mod drop_ui;
 mod overlay;
 mod placement;
@@ -13,6 +15,7 @@ use capx_sync::{AppConfig, MyDayClient, fetch_screenshot_bundle, load_recent_cap
 use clap::{Parser, Subcommand};
 use eframe::egui;
 
+use crate::capture_worker::Shot;
 use crate::overlay::CapxOverlayApp;
 
 #[derive(Parser)]
@@ -271,7 +274,7 @@ fn run_overlay(cfg: AppConfig) -> anyhow::Result<()> {
         "CapX",
         options,
         Box::new(|cc| {
-            let mut app = CapxOverlayApp::new(frame, cfg);
+            let mut app = CapxOverlayApp::new(Shot::of_screen(frame), cfg);
             app.set_screen_context(None);
             app.ensure_texture(&cc.egui_ctx);
             Ok(Box::new(app))
@@ -332,7 +335,7 @@ fn open_remote_image(uri: &str, cfg: AppConfig) -> anyhow::Result<()> {
         "CapX Editor",
         options,
         Box::new(|cc| {
-            let mut app = CapxOverlayApp::with_remote_bundle(frame, cfg, initial_annotations, code_opt);
+            let mut app = CapxOverlayApp::with_remote_bundle(Shot::of_image(frame), cfg, initial_annotations, code_opt);
             app.ensure_texture(&cc.egui_ctx);
             Ok(Box::new(app))
         }),

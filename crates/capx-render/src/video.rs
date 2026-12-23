@@ -152,16 +152,15 @@ pub fn encode_gif(
 
         let default_delay = (1000 / session.fps.max(1)).max(20) as u32;
         for (i, f) in frames.iter().enumerate() {
-            let mut img = if dst_w != src_w || dst_h != src_h {
-                image::imageops::resize(
-                    &f.image,
+            let mut img = f.image();
+            if dst_w != src_w || dst_h != src_h {
+                img = image::imageops::resize(
+                    &img,
                     dst_w,
                     dst_h,
                     image::imageops::FilterType::Triangle,
-                )
-            } else {
-                f.image.clone()
-            };
+                );
+            }
 
             if show_ripples && !session.clicks.is_empty() {
                 apply_click_ripples(&mut img, f.time_ms, &session.clicks, scale_x, scale_y);
@@ -254,11 +253,10 @@ pub fn encode_mp4(
 
     if let Some(mut stdin) = child.stdin.take() {
         for f in &frames {
-            let mut img = if f.image.width() != dst_w || f.image.height() != dst_h {
-                image::imageops::crop_imm(&f.image, 0, 0, dst_w.min(f.image.width()), dst_h.min(f.image.height())).to_image()
-            } else {
-                f.image.clone()
-            };
+            let mut img = f.image();
+            if img.width() != dst_w || img.height() != dst_h {
+                img = image::imageops::crop_imm(&img, 0, 0, dst_w.min(img.width()), dst_h.min(img.height())).to_image();
+            }
             if img.width() != dst_w || img.height() != dst_h {
                 img = image::imageops::resize(&img, dst_w, dst_h, image::imageops::FilterType::Triangle);
             }
@@ -403,8 +401,8 @@ mod tests {
             fps: 15,
             duration_ms: 200,
             frames: vec![
-                RecordedFrame { image: f1, time_ms: 0 },
-                RecordedFrame { image: f2, time_ms: 100 },
+                RecordedFrame::new(&f1, 0),
+                RecordedFrame::new(&f2, 100),
             ],
             clicks: vec![ClickEvent { x: 32.0, y: 24.0, time_ms: 20 }],
         };

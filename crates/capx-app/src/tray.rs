@@ -3,10 +3,7 @@ use std::process::Command;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use capx_capture::{
-    CapturedFrame, MonitorInfo, RegionRecorder, capture_all_monitors, cursor_position,
-    frame_index_at, monitor_at_cursor,
-};
+use capx_capture::{MonitorInfo, RegionRecorder, cursor_position, monitor_at_cursor};
 use capx_sync::{AppConfig, DropItem, updater};
 use eframe::egui;
 use global_hotkey::hotkey::{Code, HotKey, Modifiers};
@@ -14,11 +11,12 @@ use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
 use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
+use crate::capture_worker::{CaptureWorker, Shot, ShotMsg};
 use crate::drop_ui::{
     DropPaletteState, PaletteOutcome, current_device_name, drop_clipboard_in_background,
 };
 use crate::overlay::{CapxOverlayApp, OverlayOutcome};
-use crate::placement::{self, NativeRect};
+use crate::placement::{self, NativeRect, Placement};
 use crate::recorder_ui::{
     ActiveRecording, PreviewOutcome, RecordingControlAction, RecordingPreviewState,
 };
@@ -26,6 +24,7 @@ use crate::recorder_ui::{
 #[derive(Debug)]
 pub enum TrayMsg {
     Capture,
+    Shot(ShotMsg),
     DropClipboard,
     OpenDropPalette,
     DropsSynced(Vec<DropItem>),
@@ -47,6 +46,100 @@ struct PinnedWindow {
     raw_rgba: Vec<u8>,
 }
 
+/// The screens of one capture press. Slots fill in as the worker delivers
+/// them; the screen under the cursor always arrives first.
+struct CaptureSession {
+    generation: u64,
+    shots: Vec<Option<Shot>>,
+    active: usize,
+}
+
+impl CaptureSession {
+    fn screen_at(&self, x: i32, y: i32) -> Option<usize> {
+        self.shots
+            .iter()
+            .position(|s| s.as_ref().is_some_and(|s| s.frame.monitor.contains(x, y)))
+    }
+
+    /// Nearest captured screen walking `step` (±1) from the active one.
+    fn neighbour(&self, step: i32) -> Option<usize> {
+        let len = self.shots.len() as i32;
+        (1..len)
+            .map(|k| (self.active as i32 + step * k).rem_euclid(len) as usize)
+            .find(|i| self.shots[*i].is_some())
+    }
+}
+
+/// Measures hotkey-to-visible latency. Enable with `RUST_LOG=capx::latency=debug`.
+#[derive(Default)]
+struct LatencyProbe {
+    started: Option<Instant>,
+    shown_frames: u32,
+}
+
+impl LatencyProbe {
+    fn start(&mut self) {
+        self.started = Some(Instant::now());
+        self.shown_frames = 0;
+    }
+
+    fn elapsed_ms(&self) -> Option<f64> {
+        self.started.map(|t| t.elapsed().as_secs_f64() * 1000.0)
+    }
+
+    fn first_shot_ready(&self) {
+        if let Some(ms) = self.elapsed_ms() {
+            tracing::debug!(target: "capx::latency", "first shot ready after {ms:.1}ms");
+        }
+    }
+
+    /// Call on every overlay frame after the window was told to appear. The
+    /// window turns visible only once that frame ends, so the second such
+    /// frame is the first one on screen; its start time is the latency.
+    fn shown_frame(&mut self, ctx: &egui::Context) -> Option<f64> {
+        let ms = self.elapsed_ms()?;
+        self.shown_frames += 1;
+        if self.shown_frames == 1 {
+            ctx.request_repaint();
+            return None;
+        }
+        self.started = None;
+        tracing::debug!(target: "capx::latency", "overlay visible after {ms:.1}ms");
+        Some(ms)
+    }
+}
+
+/// `CAPX_BENCH_CAPTURES=N capx tray` opens and closes the overlay N times,
+/// prints the hotkey-to-visible latency of each run, then exits.
+struct CaptureBench {
+    remaining: u32,
+    samples: Vec<f64>,
+    close_at: Option<Instant>,
+    next_at: Instant,
+}
+
+impl CaptureBench {
+    fn from_env() -> Option<Self> {
+        let runs: u32 = std::env::var("CAPX_BENCH_CAPTURES").ok()?.parse().ok()?;
+        Some(Self {
+            remaining: runs,
+            samples: Vec::new(),
+            close_at: None,
+            next_at: Instant::now() + Duration::from_secs(2),
+        })
+    }
+
+    fn report(&self) {
+        let mut sorted = self.samples.clone();
+        sorted.sort_by(f64::total_cmp);
+        let runs: Vec<String> = self.samples.iter().map(|ms| format!("{ms:.1}")).collect();
+        println!("hotkey-to-visible ms per run: {}", runs.join(" "));
+        if let Some(median) = sorted.get(sorted.len() / 2) {
+            println!("median {median:.1}ms over {} runs", sorted.len());
+        }
+    }
+}
+
 struct ResidentTrayApp {
     _tray: Option<TrayIcon>,
     _hotkey_mgr: Option<GlobalHotKeyManager>,
@@ -57,13 +150,21 @@ struct ResidentTrayApp {
     rx: mpsc::Receiver<TrayMsg>,
     save_root: PathBuf,
 
-    // Pre-warmed overlay state (0ms wgpu cold-start!)
+    // The overlay window lives for the whole process and is only hidden
+    // between captures, so a capture never pays for window or surface creation.
     overlay: Option<CapxOverlayApp>,
-    overlay_visible: bool,
     overlay_bounds: ([f32; 2], [f32; 2]),
-    captured_frames: Vec<CapturedFrame>,
-    active_frame_idx: usize,
+    /// Moves the hidden window to the cursor's screen while the capture runs.
+    overlay_prealign: Option<Placement>,
+    capture_worker: CaptureWorker,
+    /// Bumped per capture press and whenever a session ends; shots answering
+    /// an older generation are dropped.
+    requested_generation: u64,
+    /// `Some` exactly while the overlay shows a capture.
+    session: Option<CaptureSession>,
     active_monitor: MonitorInfo,
+    latency: LatencyProbe,
+    bench: Option<CaptureBench>,
 
     // Pinned floating reference windows
     pinned_windows: Vec<PinnedWindow>,
@@ -90,50 +191,109 @@ impl ResidentTrayApp {
         ctx.request_repaint();
     }
 
-    fn screen_badge_for(&self, idx: usize) -> Option<String> {
-        let total = self.captured_frames.len();
-        if total <= 1 {
-            return None;
-        }
-        let name = &self.captured_frames[idx].monitor.name;
-        Some(format!("Screen {}/{total} · {name}", idx + 1))
-    }
-
-    fn load_overlay_frame(&mut self, ctx: &egui::Context, idx: usize) {
-        let Some(frame) = self.captured_frames.get(idx).cloned() else {
+    fn load_overlay_frame(&mut self, idx: usize) {
+        let Some(session) = &mut self.session else {
             return;
         };
+        let Some(shot) = session.shots.get(idx).cloned().flatten() else {
+            return;
+        };
+        session.active = idx;
+        let total = session.shots.len();
+        let monitor = &shot.frame.monitor;
+        self.active_monitor = monitor.clone();
+        self.overlay_bounds = NativeRect::of_monitor(monitor).logical_guess(monitor);
+        let badge =
+            (total > 1).then(|| format!("Screen {}/{total} · {}", idx + 1, monitor.name));
+
         let cfg = AppConfig::load_or_default(&AppConfig::default_config_path());
-        self.active_frame_idx = idx;
-        self.active_monitor = frame.monitor.clone();
-        self.overlay_bounds = NativeRect::of_monitor(&frame.monitor).logical_guess(&frame.monitor);
-        let badge = self.screen_badge_for(idx);
-
-        if let Some(ov) = &mut self.overlay {
-            ov.reload_frame(ctx, frame, cfg);
-            ov.set_screen_context(badge);
-        } else {
-            let mut ov = CapxOverlayApp::new(frame, cfg);
-            ov.set_screen_context(badge);
-            ov.ensure_texture(ctx);
-            self.overlay = Some(ov);
-        }
+        let overlay = match &mut self.overlay {
+            Some(overlay) => {
+                overlay.reload_frame(shot, cfg);
+                overlay
+            }
+            None => self.overlay.insert(CapxOverlayApp::new(shot, cfg)),
+        };
+        overlay.set_screen_context(badge);
     }
 
-    fn trigger_capture(&mut self, ctx: &egui::Context) {
-        let cursor = cursor_position();
-        let Ok(frames) = capture_all_monitors() else {
+    fn request_capture(&mut self) {
+        self.requested_generation += 1;
+        self.latency.start();
+        if self.session.is_none()
+            && let Some(monitor) = monitor_at_cursor()
+        {
+            let target = NativeRect::of_monitor(&monitor);
+            self.overlay_bounds = target.logical_guess(&monitor);
+            self.overlay_prealign = Some(Placement::new(target, true));
+        }
+        self.capture_worker
+            .request(self.requested_generation, cursor_position());
+    }
+
+    fn accept_shot(&mut self, ctx: &egui::Context, msg: ShotMsg) {
+        if msg.generation != self.requested_generation || msg.index >= msg.total {
             return;
-        };
-        let idx = cursor
-            .and_then(|(x, y)| frame_index_at(&frames, x, y))
-            .or_else(|| frames.iter().position(|f| f.monitor.is_primary))
-            .unwrap_or(0);
-        self.captured_frames = frames;
-        self.load_overlay_frame(ctx, idx);
-        self.overlay_visible = true;
+        }
+        match &mut self.session {
+            Some(session) if session.generation == msg.generation => {
+                if let Some(slot) = session.shots.get_mut(msg.index) {
+                    *slot = Some(msg.shot);
+                }
+            }
+            _ => {
+                let mut shots: Vec<Option<Shot>> = (0..msg.total).map(|_| None).collect();
+                shots[msg.index] = Some(msg.shot);
+                self.session = Some(CaptureSession {
+                    generation: msg.generation,
+                    shots,
+                    active: msg.index,
+                });
+                self.overlay_prealign = None;
+                crate::cloak::set_overlay_cloaked(false);
+                self.latency.first_shot_ready();
+                self.load_overlay_frame(msg.index);
+            }
+        }
         ctx.request_repaint();
     }
+
+    fn end_session(&mut self, ctx: &egui::Context) {
+        self.session = None;
+        self.requested_generation += 1;
+        crate::cloak::set_overlay_cloaked(true);
+        ctx.send_viewport_cmd_to(overlay_viewport_id(), egui::ViewportCommand::Visible(false));
+    }
+
+    fn drive_bench(&mut self, ctx: &egui::Context, visible_ms: Option<f64>) {
+        let Some(mut bench) = self.bench.take() else {
+            return;
+        };
+        let now = Instant::now();
+        if let Some(ms) = visible_ms {
+            bench.samples.push(ms);
+            bench.close_at = Some(now + Duration::from_millis(300));
+        }
+        if bench.close_at.is_some_and(|t| now >= t) {
+            bench.close_at = None;
+            bench.next_at = now + Duration::from_millis(700);
+            self.end_session(ctx);
+        } else if bench.close_at.is_none() && self.session.is_none() && now >= bench.next_at {
+            if bench.remaining == 0 {
+                bench.report();
+                std::process::exit(0);
+            }
+            bench.remaining -= 1;
+            bench.next_at = now + Duration::from_secs(5);
+            self.request_capture();
+        }
+        ctx.request_repaint_after(Duration::from_millis(20));
+        self.bench = Some(bench);
+    }
+}
+
+fn overlay_viewport_id() -> egui::ViewportId {
+    egui::ViewportId::from_hash_of("capx_resident_overlay")
 }
 
 impl eframe::App for ResidentTrayApp {
@@ -141,17 +301,18 @@ impl eframe::App for ResidentTrayApp {
         while let Ok(msg) = self.rx.try_recv() {
             match msg {
                 TrayMsg::Capture => {
-                    if !self.overlay_visible
+                    if self.session.is_none()
                         || self.overlay.as_ref().is_some_and(CapxOverlayApp::is_pristine)
                     {
-                        self.trigger_capture(ctx);
+                        self.request_capture();
                     } else {
-                        let overlay_id = egui::ViewportId::from_hash_of("capx_resident_overlay");
+                        let overlay_id = overlay_viewport_id();
                         ctx.send_viewport_cmd_to(overlay_id, egui::ViewportCommand::Visible(true));
                         ctx.send_viewport_cmd_to(overlay_id, egui::ViewportCommand::Focus);
                         ctx.request_repaint();
                     }
                 }
+                TrayMsg::Shot(msg) => self.accept_shot(ctx, msg),
                 TrayMsg::DropClipboard => {
                     drop_clipboard_in_background(self.tx.clone(), ctx.clone());
                 }
@@ -176,7 +337,7 @@ impl eframe::App for ResidentTrayApp {
                         let is_new = self.last_seen_drop_id.as_deref() != Some(top.id.as_str());
                         if self.drops_initialized
                             && is_new
-                            && !self.overlay_visible
+                            && self.session.is_none()
                             && top.device_name != current_device_name()
                         {
                             let preview = top
@@ -242,8 +403,6 @@ impl eframe::App for ResidentTrayApp {
                     });
                 }
                 TrayMsg::Relaunch(exe_path) => {
-                    self.overlay_visible = false;
-                    self.captured_frames.clear();
                     if let Some(rec) = self.active_recording.take() {
                         let _ = rec.recorder.stop();
                     }
@@ -258,8 +417,6 @@ impl eframe::App for ResidentTrayApp {
                     self.show_toast(ctx, msg, 2800);
                 }
                 TrayMsg::Quit => {
-                    self.overlay_visible = false;
-                    self.captured_frames.clear();
                     if let Some(rec) = self.active_recording.take() {
                         let _ = rec.recorder.stop();
                     }
@@ -274,115 +431,124 @@ impl eframe::App for ResidentTrayApp {
             }
         }
 
-        // 1. Pre-warmed Overlay Viewport (instant show/hide)
-        if self.overlay_visible {
-            // Follow the mouse across monitors until the user starts selecting/annotating.
-            if self.captured_frames.len() > 1
-                && self.overlay.as_ref().is_some_and(CapxOverlayApp::is_pristine)
+        // 1. Resident overlay viewport: declared every frame so eframe keeps the
+        // window and its surface alive; it is merely hidden between captures.
+        // Follow the mouse across screens until the user starts selecting.
+        if let Some(session) = &self.session
+            && session.shots.len() > 1
+            && self.overlay.as_ref().is_some_and(CapxOverlayApp::is_pristine)
+        {
+            if let Some((cx, cy)) = cursor_position()
+                && let Some(idx) = session.screen_at(cx, cy)
+                && idx != session.active
             {
-                if let Some((cx, cy)) = cursor_position()
-                    && let Some(idx) = frame_index_at(&self.captured_frames, cx, cy)
-                    && idx != self.active_frame_idx
-                {
-                    self.load_overlay_frame(ctx, idx);
-                }
-                ctx.request_repaint_after(Duration::from_millis(60));
+                self.load_overlay_frame(idx);
             }
+            ctx.request_repaint_after(Duration::from_millis(60));
+        }
 
-            let overlay_id = egui::ViewportId::from_hash_of("capx_resident_overlay");
-            let (pos, size) = self.overlay_bounds;
-            let builder = egui::ViewportBuilder::default()
-                .with_position(pos)
-                .with_inner_size(size)
-                .with_decorations(false)
-                .with_transparent(true)
-                .with_visible(false)
-                .with_always_on_top();
+        let overlay_id = overlay_viewport_id();
+        let (pos, size) = self.overlay_bounds;
+        let builder = egui::ViewportBuilder::default()
+            .with_position(pos)
+            .with_inner_size(size)
+            .with_decorations(false)
+            .with_transparent(true)
+            .with_title(crate::cloak::OVERLAY_TITLE)
+            .with_visible(false)
+            .with_taskbar(false)
+            .with_always_on_top();
 
-            let mut close_outcome: Option<OverlayOutcome> = None;
-            ctx.show_viewport_immediate(overlay_id, builder, |ui_ctx, _class| {
+        let showing = self.session.is_some();
+        let mut close_outcome: Option<OverlayOutcome> = None;
+        ctx.show_viewport_immediate(overlay_id, builder, |ui_ctx, _class| {
+            if showing {
                 if let Some(ov) = &mut self.overlay {
                     let res = ov.render_overlay_ui(ui_ctx);
                     if !matches!(res, OverlayOutcome::Continue) {
                         close_outcome = Some(res);
                     }
                 }
-            });
-
-            match close_outcome {
-                Some(OverlayOutcome::SwitchMonitor { step }) if self.captured_frames.len() > 1 => {
-                    let len = self.captured_frames.len() as i32;
-                    let next = (self.active_frame_idx as i32 + step).rem_euclid(len) as usize;
-                    self.load_overlay_frame(ctx, next);
-                    ctx.request_repaint();
-                }
-                Some(OverlayOutcome::Close { toast }) => {
-                    self.overlay_visible = false;
-                    self.captured_frames.clear();
-                    ctx.send_viewport_cmd_to(overlay_id, egui::ViewportCommand::Visible(false));
-                    if let Some(msg) = toast {
-                        self.toast = Some((msg, Instant::now() + Duration::from_millis(1800)));
-                        let toast_id = egui::ViewportId::from_hash_of("capx_floating_toast");
-                        ctx.send_viewport_cmd_to(toast_id, egui::ViewportCommand::Visible(true));
-                    }
-                    ctx.request_repaint();
-                }
-                Some(OverlayOutcome::Pin { image }) => {
-                    self.overlay_visible = false;
-                    self.captured_frames.clear();
-                    ctx.send_viewport_cmd_to(overlay_id, egui::ViewportCommand::Visible(false));
-                    self.next_pin_id += 1;
-                    let pin_id = egui::ViewportId::from_hash_of(format!(
-                        "capx_pin_{}",
-                        self.next_pin_id
-                    ));
-                    let (w, h) = image.dimensions();
-                    self.pinned_windows.push(PinnedWindow {
-                        id: pin_id,
-                        width: w,
-                        height: h,
-                        zoom: 1.0,
-                        texture: None,
-                        raw_rgba: image.into_raw(),
-                    });
-                    ctx.request_repaint();
-                }
-                Some(OverlayOutcome::StartRecord {
-                    region_phys,
-                    region_native,
-                    monitor,
-                    scale,
-                    monitor_origin,
-                    project_slug,
-                    project_name,
-                    remote_project_id,
-                    expires_in_hours,
-                }) => {
-                    self.overlay_visible = false;
-                    self.captured_frames.clear();
-                    self.active_monitor = monitor.clone();
-                    ctx.send_viewport_cmd_to(overlay_id, egui::ViewportCommand::Visible(false));
-                    match RegionRecorder::start(region_phys, 15, monitor_origin, scale) {
-                        Ok(recorder) => {
-                            self.active_recording = Some(ActiveRecording {
-                                recorder,
-                                region_native,
-                                monitor,
-                                pill_placement: None,
-                                project_slug,
-                                project_name,
-                                remote_project_id,
-                                expires_in_hours,
-                            });
-                        }
-                        Err(e) => {
-                            self.show_toast(ctx, format!("Recording failed: {e}"), 2400);
-                        }
-                    }
-                    ctx.request_repaint();
-                }
-                _ => {}
+            } else if let Some(prealign) = &mut self.overlay_prealign {
+                prealign.tick(ui_ctx);
             }
+        });
+
+        let visible_ms = if showing && self.overlay.as_ref().is_some_and(CapxOverlayApp::is_shown)
+        {
+            self.latency.shown_frame(ctx)
+        } else {
+            None
+        };
+        self.drive_bench(ctx, visible_ms);
+
+        match close_outcome {
+            Some(OverlayOutcome::SwitchMonitor { step }) => {
+                if let Some(next) = self.session.as_ref().and_then(|s| s.neighbour(step)) {
+                    self.load_overlay_frame(next);
+                }
+                ctx.request_repaint();
+            }
+            Some(OverlayOutcome::Close { toast }) => {
+                self.end_session(ctx);
+                if let Some(msg) = toast {
+                    self.toast = Some((msg, Instant::now() + Duration::from_millis(1800)));
+                    let toast_id = egui::ViewportId::from_hash_of("capx_floating_toast");
+                    ctx.send_viewport_cmd_to(toast_id, egui::ViewportCommand::Visible(true));
+                }
+                ctx.request_repaint();
+            }
+            Some(OverlayOutcome::Pin { image }) => {
+                self.end_session(ctx);
+                self.next_pin_id += 1;
+                let pin_id = egui::ViewportId::from_hash_of(format!(
+                    "capx_pin_{}",
+                    self.next_pin_id
+                ));
+                let (w, h) = image.dimensions();
+                self.pinned_windows.push(PinnedWindow {
+                    id: pin_id,
+                    width: w,
+                    height: h,
+                    zoom: 1.0,
+                    texture: None,
+                    raw_rgba: image.into_raw(),
+                });
+                ctx.request_repaint();
+            }
+            Some(OverlayOutcome::StartRecord {
+                region_phys,
+                region_native,
+                monitor,
+                scale,
+                monitor_origin,
+                project_slug,
+                project_name,
+                remote_project_id,
+                expires_in_hours,
+            }) => {
+                self.end_session(ctx);
+                self.active_monitor = monitor.clone();
+                match RegionRecorder::start(region_phys, 15, monitor_origin, scale) {
+                    Ok(recorder) => {
+                        self.active_recording = Some(ActiveRecording {
+                            recorder,
+                            region_native,
+                            monitor,
+                            pill_placement: None,
+                            project_slug,
+                            project_name,
+                            remote_project_id,
+                            expires_in_hours,
+                        });
+                    }
+                    Err(e) => {
+                        self.show_toast(ctx, format!("Recording failed: {e}"), 2400);
+                    }
+                }
+                ctx.request_repaint();
+            }
+            _ => {}
         }
 
         // 1b. Floating Pin-to-Screen Reference Windows
@@ -587,16 +753,25 @@ impl eframe::App for ResidentTrayApp {
 }
 
 pub fn run_tray_daemon() -> anyhow::Result<()> {
+    // A bench run measures alongside the installed daemon, so it takes
+    // neither the single-instance lock nor the global hotkeys.
+    let bench = CaptureBench::from_env();
     #[cfg(windows)]
-    let instance_lock = match SingleInstanceGuard::acquire() {
-        Some(g) => g,
-        None => {
-            tracing::info!("CapX tray daemon is already running; exiting duplicate instance.");
-            return Ok(());
+    let instance_lock = if bench.is_some() {
+        None
+    } else {
+        match SingleInstanceGuard::acquire() {
+            Some(g) => Some(g),
+            None => {
+                tracing::info!("CapX tray daemon is already running; exiting duplicate instance.");
+                return Ok(());
+            }
         }
     };
 
-    let _ = crate::register_url_protocol();
+    std::thread::spawn(|| {
+        let _ = crate::register_url_protocol();
+    });
     updater::cleanup_old_binary();
     let cfg = AppConfig::load_or_default(&AppConfig::default_config_path());
 
@@ -639,13 +814,29 @@ pub fn run_tray_daemon() -> anyhow::Result<()> {
 
     let hotkey_mgr = GlobalHotKeyManager::new()?;
     let hotkey = HotKey::new(Some(Modifiers::ALT | Modifiers::SHIFT), Code::KeyA);
-    let _ = hotkey_mgr.register(hotkey);
     let prt_hotkey = HotKey::new(None, Code::PrintScreen);
-    let _ = hotkey_mgr.register(prt_hotkey);
     let drop_hotkey = HotKey::new(Some(Modifiers::ALT | Modifiers::SHIFT), Code::KeyD);
-    let _ = hotkey_mgr.register(drop_hotkey);
     let palette_hotkey = HotKey::new(Some(Modifiers::ALT | Modifiers::SHIFT), Code::KeyV);
-    let _ = hotkey_mgr.register(palette_hotkey);
+    let mut taken_hotkeys: Vec<&str> = Vec::new();
+    if bench.is_none() {
+        for (key, label) in [
+            (hotkey, "Alt+Shift+A"),
+            (prt_hotkey, "PrtSc"),
+            (drop_hotkey, "Alt+Shift+D"),
+            (palette_hotkey, "Alt+Shift+V"),
+        ] {
+            if let Err(e) = hotkey_mgr.register(key) {
+                tracing::warn!("could not register hotkey {label}: {e}");
+                taken_hotkeys.push(label);
+            }
+        }
+    }
+    let startup_toast = (!taken_hotkeys.is_empty()).then(|| {
+        (
+            format!("Hotkey taken by another app: {}", taken_hotkeys.join(", ")),
+            Instant::now() + Duration::from_secs(6),
+        )
+    });
 
     let (tx, rx) = mpsc::channel::<TrayMsg>();
 
@@ -690,7 +881,7 @@ pub fn run_tray_daemon() -> anyhow::Result<()> {
             TrayIconEvent::set_event_handler(Some(move |ev| {
                 if let TrayIconEvent::Click {
                     button: MouseButton::Left,
-                    button_state: MouseButtonState::Up,
+                    button_state: MouseButtonState::Down,
                     ..
                 } = ev
                 {
@@ -789,24 +980,29 @@ pub fn run_tray_daemon() -> anyhow::Result<()> {
                 scale_factor: 1.0,
                 is_primary: true,
             });
+            let capture_worker = CaptureWorker::spawn(tx.clone(), cc.egui_ctx.clone());
             Ok(Box::new(ResidentTrayApp {
                 _tray: Some(tray),
                 _hotkey_mgr: Some(hotkey_mgr),
                 #[cfg(windows)]
-                _instance_lock: Some(instance_lock),
+                _instance_lock: instance_lock,
                 autostart_item,
                 tx,
                 rx,
                 save_root,
                 overlay: None,
-                overlay_visible: false,
-                overlay_bounds: ([0.0, 0.0], [1920.0, 1080.0]),
-                captured_frames: Vec::new(),
-                active_frame_idx: 0,
+                overlay_bounds: NativeRect::of_monitor(&initial_monitor)
+                    .logical_guess(&initial_monitor),
+                overlay_prealign: None,
+                capture_worker,
+                requested_generation: 0,
+                session: None,
                 active_monitor: initial_monitor,
+                latency: LatencyProbe::default(),
+                bench,
                 pinned_windows: Vec::new(),
                 next_pin_id: 0,
-                toast: None,
+                toast: startup_toast,
                 active_recording: None,
                 recording_preview: None,
                 drop_palette: None,

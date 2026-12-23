@@ -1,3 +1,6 @@
+#[cfg(windows)]
+mod dxgi;
+
 use capx_core::{Color, Rect};
 use image::RgbaImage;
 use thiserror::Error;
@@ -132,54 +135,47 @@ pub fn capture_monitor_at_cursor() -> Result<CapturedFrame, CaptureError> {
     capture_primary_monitor()
 }
 
-/// Captures every connected monitor, sorted left-to-right then top-to-bottom.
+/// Reusable grabber for repeated captures.
 ///
-/// Monitors are grabbed in parallel so the snapshot is as close to a single
-/// instant as possible. A monitor that fails to capture is skipped; an error is
-/// returned only when nothing could be captured.
-pub fn capture_all_monitors() -> Result<Vec<CapturedFrame>, CaptureError> {
-    let count = xcap::Monitor::all()
-        .map_err(|e| CaptureError::Backend(e.to_string()))?
-        .len();
-    if count == 0 {
-        return Err(CaptureError::NoMonitors);
-    }
+/// On Windows it keeps a Desktop Duplication session open per display and
+/// reads the latest composed frame from it, several times faster than a GDI
+/// blit. Displays that path cannot serve right now (rotated, duplication
+/// denied, nothing composed since the session opened) and other platforms go
+/// through `xcap`.
+pub struct ScreenGrabber {
+    #[cfg(windows)]
+    duplicator: Option<dxgi::Duplicator>,
+}
 
-    // xcap monitor handles are not guaranteed to be `Send`, so each worker
-    // re-enumerates and picks its own index.
-    let results: Vec<Result<CapturedFrame, CaptureError>> = std::thread::scope(|s| {
-        let handles: Vec<_> = (0..count)
-            .map(|idx| {
-                s.spawn(move || {
-                    let monitors = xcap::Monitor::all()
-                        .map_err(|e| CaptureError::Backend(e.to_string()))?;
-                    let m = monitors.get(idx).ok_or(CaptureError::NoMonitors)?;
-                    capture_xcap_monitor(m)
-                })
-            })
-            .collect();
-        handles
-            .into_iter()
-            .map(|h| {
-                h.join()
-                    .unwrap_or_else(|_| Err(CaptureError::Backend("capture thread panicked".into())))
-            })
-            .collect()
-    });
-
-    let mut frames = Vec::with_capacity(count);
-    let mut last_err = None;
-    for r in results {
-        match r {
-            Ok(f) => frames.push(f),
-            Err(e) => last_err = Some(e),
+impl ScreenGrabber {
+    /// Slow on Windows (creates the graphics device): call it off the UI thread.
+    pub fn new() -> Self {
+        Self {
+            #[cfg(windows)]
+            duplicator: dxgi::Duplicator::new(),
         }
     }
-    if frames.is_empty() {
-        return Err(last_err.unwrap_or(CaptureError::NoMonitors));
+
+    pub fn capture(&mut self, monitor: &MonitorInfo) -> Result<CapturedFrame, CaptureError> {
+        #[cfg(windows)]
+        if let Some(duplicator) = &mut self.duplicator
+            && let Some(image) =
+                duplicator.grab((monitor.x, monitor.y), (monitor.width, monitor.height))
+        {
+            return Ok(CapturedFrame {
+                monitor: monitor.clone(),
+                image,
+            });
+        }
+        let live = find_monitor_by_origin((monitor.x, monitor.y)).ok_or(CaptureError::NoMonitors)?;
+        capture_xcap_monitor(&live)
     }
-    sort_frames_spatially(&mut frames);
-    Ok(frames)
+}
+
+impl Default for ScreenGrabber {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 /// Lists connected monitors without capturing pixels, sorted left-to-right.
@@ -209,15 +205,6 @@ pub fn monitor_at_cursor() -> Option<MonitorInfo> {
         .find(|m| m.is_primary)
         .or_else(|| monitors.first())
         .cloned()
-}
-
-/// Index of the frame whose monitor contains the OS-native point `(x, y)`.
-pub fn frame_index_at(frames: &[CapturedFrame], x: i32, y: i32) -> Option<usize> {
-    frames.iter().position(|f| f.monitor.contains(x, y))
-}
-
-fn sort_frames_spatially(frames: &mut [CapturedFrame]) {
-    frames.sort_by_key(|f| (f.monitor.x, f.monitor.y));
 }
 
 fn capture_xcap_monitor(m: &xcap::Monitor) -> Result<CapturedFrame, CaptureError> {
@@ -315,11 +302,66 @@ pub struct ClickEvent {
     pub time_ms: u64,
 }
 
+/// One recorded frame, held LZ4-compressed. Raw RGBA at 15 fps would need
+/// gigabytes for a full-screen recording; screen content packs many times
+/// smaller, and identical consecutive frames share one allocation.
 #[derive(Debug, Clone)]
 pub struct RecordedFrame {
-    pub image: RgbaImage,
+    packed: std::sync::Arc<PackedImage>,
     pub time_ms: u64,
 }
+
+#[derive(Debug)]
+struct PackedImage {
+    width: u32,
+    height: u32,
+    lz4: Vec<u8>,
+}
+
+impl RecordedFrame {
+    pub fn new(image: &RgbaImage, time_ms: u64) -> Self {
+        Self {
+            packed: std::sync::Arc::new(PackedImage {
+                width: image.width(),
+                height: image.height(),
+                lz4: lz4_flex::block::compress(image.as_raw()),
+            }),
+            time_ms,
+        }
+    }
+
+    /// A frame showing the same pixels as `self` at a later time.
+    fn repeated_at(&self, time_ms: u64) -> Self {
+        Self {
+            packed: std::sync::Arc::clone(&self.packed),
+            time_ms,
+        }
+    }
+
+    pub fn width(&self) -> u32 {
+        self.packed.width
+    }
+
+    pub fn height(&self) -> u32 {
+        self.packed.height
+    }
+
+    /// Bytes this frame's pixels occupy in memory.
+    fn packed_len(&self) -> usize {
+        self.packed.lz4.len()
+    }
+
+    /// Unpacks the pixels.
+    pub fn image(&self) -> RgbaImage {
+        let (w, h) = (self.packed.width, self.packed.height);
+        let raw = lz4_flex::block::decompress(&self.packed.lz4, w as usize * h as usize * 4)
+            .expect("frame was packed by RecordedFrame::new");
+        RgbaImage::from_raw(w, h, raw).expect("unpacked size matches the frame dimensions")
+    }
+}
+
+/// Recording stops by itself once the packed frames reach this size.
+const RECORDING_MEMORY_BUDGET: usize = 1536 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct RecordedSession {
@@ -379,9 +421,14 @@ impl RegionRecorder {
             let mut active_ms: u64 = 0;
             let mut last_tick = Instant::now();
             let mut was_down = false;
-            let max_frames = (fps as usize) * 120; // cap at 120s to bound RAM
+            let max_frames = (fps as usize) * 120;
+            let mut last_raw: Vec<u8> = Vec::new();
+            let mut packed_bytes: usize = 0;
 
-            while !stop_bg.load(Ordering::Relaxed) && frames.len() < max_frames {
+            while !stop_bg.load(Ordering::Relaxed)
+                && frames.len() < max_frames
+                && packed_bytes < RECORDING_MEMORY_BUDGET
+            {
                 let tick_start = Instant::now();
                 let dt = tick_start.saturating_duration_since(last_tick).as_millis() as u64;
                 last_tick = tick_start;
@@ -414,10 +461,17 @@ impl RegionRecorder {
                     if let Some(m) = &monitor
                         && let Some(cropped) = grab_region(m, rx, ry, rw, rh, monitor_px)
                     {
-                        frames.push(RecordedFrame {
-                            image: cropped,
-                            time_ms: active_ms,
+                        let unchanged = frames
+                            .last()
+                            .filter(|_| last_raw == *cropped.as_raw())
+                            .map(|prev| prev.repeated_at(active_ms));
+                        let frame = unchanged.unwrap_or_else(|| {
+                            let frame = RecordedFrame::new(&cropped, active_ms);
+                            packed_bytes += frame.packed_len();
+                            last_raw = cropped.into_raw();
+                            frame
                         });
+                        frames.push(frame);
                         count_bg.store(frames.len() as u64, Ordering::Relaxed);
                     }
                 }
@@ -430,7 +484,7 @@ impl RegionRecorder {
 
             let (out_w, out_h) = frames
                 .first()
-                .map(|f| f.image.dimensions())
+                .map(|f| (f.width(), f.height()))
                 .unwrap_or((rw, rh));
             RecordedSession {
                 width: out_w,
@@ -596,6 +650,19 @@ mod tests {
         let frame = synthetic_frame();
         assert_eq!(frame.sample_pixel(10, 20), Some(Color::rgb(255, 128, 0)));
         assert_eq!(frame.sample_pixel(200, 200), None);
+    }
+
+    #[test]
+    fn recorded_frame_round_trips_pixels() {
+        let frame = synthetic_frame();
+        let recorded = RecordedFrame::new(&frame.image, 40);
+        assert_eq!((recorded.width(), recorded.height()), (100, 100));
+        assert_eq!(recorded.image(), frame.image);
+        assert!(recorded.packed_len() < frame.image.as_raw().len() / 10);
+
+        let later = recorded.repeated_at(80);
+        assert_eq!(later.time_ms, 80);
+        assert_eq!(later.image(), frame.image);
     }
 
     #[test]
