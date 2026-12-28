@@ -1,20 +1,10 @@
-use std::process::Command;
+#[cfg(windows)]
+const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 
 pub fn is_enabled() -> bool {
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let out = Command::new("reg")
-            .args([
-                "query",
-                r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
-                "/v",
-                "CapX",
-            ])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output();
-        matches!(out, Ok(o) if o.status.success())
+        crate::registry::has_value(RUN_KEY, "CapX")
     }
     #[cfg(target_os = "macos")]
     {
@@ -29,39 +19,11 @@ pub fn is_enabled() -> bool {
 pub fn set_enabled(enable: bool) -> anyhow::Result<()> {
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         if enable {
             let exe = std::env::current_exe()?;
-            let val = format!("\"{}\"", exe.display());
-            let status = Command::new("reg")
-                .args([
-                    "add",
-                    r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
-                    "/v",
-                    "CapX",
-                    "/t",
-                    "REG_SZ",
-                    "/d",
-                    &val,
-                    "/f",
-                ])
-                .creation_flags(CREATE_NO_WINDOW)
-                .status()?;
-            if !status.success() {
-                anyhow::bail!("Failed to add Windows startup registry entry");
-            }
+            crate::registry::set_string(RUN_KEY, Some("CapX"), &format!("\"{}\"", exe.display()))?;
         } else {
-            let _ = Command::new("reg")
-                .args([
-                    "delete",
-                    r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
-                    "/v",
-                    "CapX",
-                    "/f",
-                ])
-                .creation_flags(CREATE_NO_WINDOW)
-                .status();
+            let _ = crate::registry::delete_value(RUN_KEY, "CapX");
         }
         Ok(())
     }

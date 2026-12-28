@@ -13,32 +13,52 @@ use eframe::egui;
 use crate::tray::TrayMsg;
 
 /// A captured screen, ready to both edit and upload to the GPU.
-#[derive(Clone)]
 pub struct Shot {
     pub frame: Arc<CapturedFrame>,
-    pub texture: Arc<egui::ColorImage>,
+    /// The frame's pixels in the layout the GPU upload wants. Built off the UI
+    /// thread, consumed by the first upload, rebuilt if ever needed again.
+    texture: Option<egui::ColorImage>,
+    opaque: bool,
 }
 
 impl Shot {
     /// For screen captures, which are always opaque.
     pub fn of_screen(frame: CapturedFrame) -> Self {
-        let texture = Arc::new(opaque_color_image(&frame.image));
         Self {
+            texture: Some(opaque_color_image(&frame.image)),
             frame: Arc::new(frame),
-            texture,
+            opaque: true,
         }
     }
 
     /// For arbitrary images that may carry transparency.
     pub fn of_image(frame: CapturedFrame) -> Self {
-        let size = [frame.image.width() as usize, frame.image.height() as usize];
-        let texture = Arc::new(egui::ColorImage::from_rgba_unmultiplied(
-            size,
-            frame.image.as_raw(),
-        ));
         Self {
+            texture: None,
             frame: Arc::new(frame),
-            texture,
+            opaque: false,
+        }
+    }
+
+    /// The pixels to upload; this shot stops holding them.
+    pub fn take_texture(&mut self) -> egui::ColorImage {
+        self.texture.take().unwrap_or_else(|| {
+            let image = &self.frame.image;
+            if self.opaque {
+                opaque_color_image(image)
+            } else {
+                let size = [image.width() as usize, image.height() as usize];
+                egui::ColorImage::from_rgba_unmultiplied(size, image.as_raw())
+            }
+        })
+    }
+
+    /// A shot of the same frame that takes over the upload pixels.
+    pub fn hand_off(&mut self) -> Shot {
+        Shot {
+            frame: Arc::clone(&self.frame),
+            texture: self.texture.take(),
+            opaque: self.opaque,
         }
     }
 }
@@ -106,7 +126,7 @@ fn serve(
     };
     let monitors = match list_monitors() {
         Ok(m) => m,
-        Err(e) => return send(TrayMsg::Toast(format!("Capture failed: {e}"))),
+        Err(e) => return send(TrayMsg::Toast(crate::toast::Toast::err(format!("Capture failed: {e}")))),
     };
     let total = monitors.len();
     let first = first_screen(&monitors, request.cursor);
@@ -121,7 +141,7 @@ fn serve(
                 shot: Shot::of_screen(frame),
             })),
             Err(e) if index == first => {
-                return send(TrayMsg::Toast(format!("Capture failed: {e}")));
+                return send(TrayMsg::Toast(crate::toast::Toast::err(format!("Capture failed: {e}"))));
             }
             Err(e) => tracing::warn!("skipping screen {index}: {e}"),
         }

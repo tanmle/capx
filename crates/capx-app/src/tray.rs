@@ -4,7 +4,7 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use capx_capture::{MonitorInfo, RegionRecorder, cursor_position, monitor_at_cursor};
-use capx_sync::{AppConfig, DropItem, updater};
+use capx_sync::{DropItem, updater};
 use eframe::egui;
 use global_hotkey::hotkey::{Code, HotKey, Modifiers};
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
@@ -12,14 +12,17 @@ use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
 use crate::capture_worker::{CaptureWorker, Shot, ShotMsg};
+use crate::config_cache::ConfigCache;
 use crate::drop_ui::{
     DropPaletteState, PaletteOutcome, current_device_name, drop_clipboard_in_background,
 };
-use crate::overlay::{CapxOverlayApp, OverlayOutcome};
-use crate::placement::{self, NativeRect, Placement};
+use crate::overlay::{CapxOverlayApp, ExportQueue, OverlayOutcome};
+use crate::motion;
+use crate::placement::{NativeRect, Placement};
 use crate::recorder_ui::{
     ActiveRecording, PreviewOutcome, RecordingControlAction, RecordingPreviewState,
 };
+use crate::toast::{Toast, ToastView};
 
 #[derive(Debug)]
 pub enum TrayMsg {
@@ -28,12 +31,16 @@ pub enum TrayMsg {
     DropClipboard,
     OpenDropPalette,
     DropsSynced(Vec<DropItem>),
+    /// This device just created a drop; list it without waiting for a sync.
+    DropCreated(DropItem),
+    /// A background recording export failed; reopen its preview.
+    ExportFailed(Box<RecordingPreviewState>, String),
     OpenFolder,
     OpenSettings,
     ToggleAutostart,
     CheckUpdate,
     Relaunch(PathBuf),
-    Toast(String),
+    Toast(Toast),
     Quit,
 }
 
@@ -44,6 +51,7 @@ struct PinnedWindow {
     zoom: f32,
     texture: Option<egui::TextureHandle>,
     raw_rgba: Vec<u8>,
+    pinned_at: Instant,
 }
 
 /// The screens of one capture press. Slots fill in as the worker delivers
@@ -149,6 +157,9 @@ struct ResidentTrayApp {
     tx: mpsc::Sender<TrayMsg>,
     rx: mpsc::Receiver<TrayMsg>,
     save_root: PathBuf,
+    config: ConfigCache,
+    /// Tells the drop poller that fresh drops matter right now.
+    drop_sync_wake: mpsc::Sender<()>,
 
     // The overlay window lives for the whole process and is only hidden
     // between captures, so a capture never pays for window or surface creation.
@@ -157,6 +168,7 @@ struct ResidentTrayApp {
     /// Moves the hidden window to the cursor's screen while the capture runs.
     overlay_prealign: Option<Placement>,
     capture_worker: CaptureWorker,
+    export_queue: ExportQueue,
     /// Bumped per capture press and whenever a session ends; shots answering
     /// an older generation are dropped.
     requested_generation: u64,
@@ -170,8 +182,8 @@ struct ResidentTrayApp {
     pinned_windows: Vec<PinnedWindow>,
     next_pin_id: u64,
 
-    // Non-blocking floating desktop toast (shown AFTER overlay closes)
-    toast: Option<(String, Instant)>,
+    // Non-blocking floating desktop toast (outlives the overlay)
+    toast: ToastView,
 
     // Screen / GIF / MP4 recording & mini trim preview
     active_recording: Option<ActiveRecording>,
@@ -181,21 +193,21 @@ struct ResidentTrayApp {
     drop_palette: Option<DropPaletteState>,
     last_seen_drop_id: Option<String>,
     drops_initialized: bool,
+    /// Drops as of the last sync, so the palette opens already filled.
+    drops_cache: Vec<DropItem>,
 }
 
 impl ResidentTrayApp {
-    fn show_toast(&mut self, ctx: &egui::Context, msg: String, ms: u64) {
-        self.toast = Some((msg, Instant::now() + Duration::from_millis(ms)));
-        let toast_id = egui::ViewportId::from_hash_of("capx_floating_toast");
-        ctx.send_viewport_cmd_to(toast_id, egui::ViewportCommand::Visible(true));
-        ctx.request_repaint();
+    fn show_toast(&mut self, ctx: &egui::Context, toast: Toast) {
+        self.toast.show(ctx, toast);
     }
 
     fn load_overlay_frame(&mut self, idx: usize) {
         let Some(session) = &mut self.session else {
             return;
         };
-        let Some(shot) = session.shots.get(idx).cloned().flatten() else {
+        let Some(shot) = session.shots.get_mut(idx).and_then(Option::as_mut).map(Shot::hand_off)
+        else {
             return;
         };
         session.active = idx;
@@ -206,13 +218,17 @@ impl ResidentTrayApp {
         let badge =
             (total > 1).then(|| format!("Screen {}/{total} · {}", idx + 1, monitor.name));
 
-        let cfg = AppConfig::load_or_default(&AppConfig::default_config_path());
+        let cfg = self.config.get().clone();
         let overlay = match &mut self.overlay {
             Some(overlay) => {
                 overlay.reload_frame(shot, cfg);
                 overlay
             }
-            None => self.overlay.insert(CapxOverlayApp::new(shot, cfg)),
+            None => {
+                let overlay = self.overlay.insert(CapxOverlayApp::new(shot, cfg));
+                overlay.set_export_queue(self.export_queue.clone());
+                overlay
+            }
         };
         overlay.set_screen_context(badge);
     }
@@ -263,6 +279,12 @@ impl ResidentTrayApp {
         self.requested_generation += 1;
         crate::cloak::set_overlay_cloaked(true);
         ctx.send_viewport_cmd_to(overlay_viewport_id(), egui::ViewportCommand::Visible(false));
+        // Nothing of the screenshot stays in memory between captures. The GPU
+        // texture is only freed by the next frame, hence the repaint.
+        if let Some(overlay) = &mut self.overlay {
+            overlay.release_frame();
+        }
+        ctx.request_repaint();
     }
 
     fn drive_bench(&mut self, ctx: &egui::Context, visible_ms: Option<f64>) {
@@ -297,6 +319,12 @@ fn overlay_viewport_id() -> egui::ViewportId {
 }
 
 impl eframe::App for ResidentTrayApp {
+    /// Toasts, the drop palette and the recording pill are see-through
+    /// windows that fade; nothing may be painted behind their contents.
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        [0.0; 4]
+    }
+
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         while let Ok(msg) = self.rx.try_recv() {
             match msg {
@@ -314,22 +342,45 @@ impl eframe::App for ResidentTrayApp {
                 }
                 TrayMsg::Shot(msg) => self.accept_shot(ctx, msg),
                 TrayMsg::DropClipboard => {
+                    // Answer the hotkey at once; the upload reports back later.
+                    if let Some(mon) = monitor_at_cursor() {
+                        self.active_monitor = mon;
+                    }
+                    self.show_toast(ctx, Toast::busy("Dropping clipboard..."));
                     drop_clipboard_in_background(self.tx.clone(), ctx.clone());
                 }
                 TrayMsg::OpenDropPalette => {
-                    if self.drop_palette.is_some() {
-                        self.drop_palette = None;
-                        let id = egui::ViewportId::from_hash_of("capx_drop_palette");
-                        ctx.send_viewport_cmd_to(id, egui::ViewportCommand::Visible(false));
+                    if let Some(palette) = &mut self.drop_palette {
+                        palette.request_close();
                     } else {
                         let mon = monitor_at_cursor().unwrap_or_else(|| self.active_monitor.clone());
                         self.active_monitor = mon.clone();
-                        self.drop_palette = Some(DropPaletteState::open(self.save_root.clone(), &mon));
+                        self.drop_palette = Some(DropPaletteState::open(
+                            self.save_root.clone(),
+                            &mon,
+                            self.drops_cache.clone(),
+                        ));
+                        let _ = self.drop_sync_wake.send(());
                     }
                     ctx.request_repaint();
                 }
+                TrayMsg::DropCreated(item) => {
+                    self.last_seen_drop_id = Some(item.id.clone());
+                    self.drops_cache.retain(|d| d.id != item.id);
+                    self.drops_cache.insert(0, item.clone());
+                    if let Some(palette) = &mut self.drop_palette {
+                        palette.insert_created(item);
+                    }
+                }
+                TrayMsg::ExportFailed(preview, error) => {
+                    self.show_toast(ctx, Toast::err(error));
+                    if self.recording_preview.is_none() {
+                        self.recording_preview = Some(*preview);
+                    }
+                }
                 TrayMsg::DropsSynced(items) => {
                     let newest = items.first().cloned();
+                    self.drops_cache.clone_from(&items);
                     if let Some(palette) = &mut self.drop_palette {
                         palette.merge_live_drops(items);
                     }
@@ -348,8 +399,8 @@ impl eframe::App for ResidentTrayApp {
                             let short: String = preview.chars().take(36).collect();
                             self.show_toast(
                                 ctx,
-                                format!("New Drop from {}: {}", top.device_name, short),
-                                2600,
+                                Toast::ok(format!("New Drop from {}: {}", top.device_name, short))
+                                    .lasting(2600),
                             );
                         }
                         self.last_seen_drop_id = Some(top.id);
@@ -360,43 +411,45 @@ impl eframe::App for ResidentTrayApp {
                 TrayMsg::OpenSettings => spawn_subcommand("settings"),
                 TrayMsg::ToggleAutostart => {
                     let target = self.autostart_item.is_checked();
-                    if crate::autostart::set_enabled(target).is_err() {
+                    // The menu already shows the new state; undo it on failure.
+                    if let Err(e) = crate::autostart::set_enabled(target) {
                         self.autostart_item.set_checked(!target);
+                        self.show_toast(ctx, Toast::err(format!("Launch at login not changed: {e}")));
                     }
                 }
                 TrayMsg::CheckUpdate => {
-                    self.show_toast(ctx, "Checking for updates...".to_string(), 2500);
+                    self.show_toast(ctx, Toast::busy("Checking for updates..."));
                     let tx = self.tx.clone();
                     let ctx_bg = ctx.clone();
                     std::thread::spawn(move || {
                         let current = env!("CARGO_PKG_VERSION");
                         match updater::check_for_update(current) {
                             Ok(None) => {
-                                let _ = tx.send(TrayMsg::Toast(format!(
+                                let _ = tx.send(TrayMsg::Toast(Toast::ok(format!(
                                     "CapX v{current} is up to date"
-                                )));
+                                ))));
                             }
                             Ok(Some(avail)) => {
-                                let _ = tx.send(TrayMsg::Toast(format!(
+                                let _ = tx.send(TrayMsg::Toast(Toast::busy(format!(
                                     "Downloading CapX v{}...",
                                     avail.version
-                                )));
+                                ))));
                                 ctx_bg.request_repaint();
                                 match updater::apply_self_update(&avail.url, &avail.sha256) {
                                     Ok(exe_path) => {
                                         let _ = tx.send(TrayMsg::Relaunch(exe_path));
                                     }
                                     Err(e) => {
-                                        let _ = tx.send(TrayMsg::Toast(format!(
+                                        let _ = tx.send(TrayMsg::Toast(Toast::err(format!(
                                             "Update failed: {e}"
-                                        )));
+                                        ))));
                                     }
                                 }
                             }
                             Err(e) => {
-                                let _ = tx.send(TrayMsg::Toast(format!(
+                                let _ = tx.send(TrayMsg::Toast(Toast::err(format!(
                                     "Update check failed: {e}"
-                                )));
+                                ))));
                             }
                         }
                         ctx_bg.request_repaint();
@@ -413,9 +466,7 @@ impl eframe::App for ResidentTrayApp {
                     let _ = Command::new(&exe_path).spawn();
                     std::process::exit(0);
                 }
-                TrayMsg::Toast(msg) => {
-                    self.show_toast(ctx, msg, 2800);
-                }
+                TrayMsg::Toast(toast) => self.show_toast(ctx, toast),
                 TrayMsg::Quit => {
                     if let Some(rec) = self.active_recording.take() {
                         let _ = rec.recorder.stop();
@@ -453,7 +504,6 @@ impl eframe::App for ResidentTrayApp {
             .with_position(pos)
             .with_inner_size(size)
             .with_decorations(false)
-            .with_transparent(true)
             .with_title(crate::cloak::OVERLAY_TITLE)
             .with_visible(false)
             .with_taskbar(false)
@@ -491,10 +541,8 @@ impl eframe::App for ResidentTrayApp {
             }
             Some(OverlayOutcome::Close { toast }) => {
                 self.end_session(ctx);
-                if let Some(msg) = toast {
-                    self.toast = Some((msg, Instant::now() + Duration::from_millis(1800)));
-                    let toast_id = egui::ViewportId::from_hash_of("capx_floating_toast");
-                    ctx.send_viewport_cmd_to(toast_id, egui::ViewportCommand::Visible(true));
+                if let Some(toast) = toast {
+                    self.show_toast(ctx, toast);
                 }
                 ctx.request_repaint();
             }
@@ -513,6 +561,7 @@ impl eframe::App for ResidentTrayApp {
                     zoom: 1.0,
                     texture: None,
                     raw_rgba: image.into_raw(),
+                    pinned_at: Instant::now(),
                 });
                 ctx.request_repaint();
             }
@@ -540,10 +589,11 @@ impl eframe::App for ResidentTrayApp {
                             project_name,
                             remote_project_id,
                             expires_in_hours,
+                            motion: Default::default(),
                         });
                     }
                     Err(e) => {
-                        self.show_toast(ctx, format!("Recording failed: {e}"), 2400);
+                        self.show_toast(ctx, Toast::err(format!("Recording failed: {e}")));
                     }
                 }
                 ctx.request_repaint();
@@ -585,14 +635,20 @@ impl eframe::App for ResidentTrayApp {
                     )));
                 }
 
+                // A fresh pin announces itself with a border that flashes
+                // white and settles to the resting indigo.
+                let settle = motion::progress_since(ui_ctx, pin.pinned_at, 0.0, 0.45)
+                    .map_or(1.0, motion::ease_out);
+                let border = egui::Stroke::new(
+                    motion::lerp(4.0, 1.5, settle),
+                    motion::mix(
+                        egui::Color32::WHITE,
+                        egui::Color32::from_rgb(99, 102, 241),
+                        settle,
+                    ),
+                );
                 egui::CentralPanel::default()
-                    .frame(
-                        egui::Frame::NONE
-                            .stroke(egui::Stroke::new(
-                                1.5_f32,
-                                egui::Color32::from_rgb(99, 102, 241),
-                            )),
-                    )
+                    .frame(egui::Frame::NONE.stroke(border))
                     .show(ui_ctx, |ui| {
                         let rect = ui.max_rect();
                         ui.painter().image(
@@ -626,7 +682,7 @@ impl eframe::App for ResidentTrayApp {
                 }
                 RecordingControlAction::Cancelled => {
                     let _ = rec.recorder.stop();
-                    self.show_toast(ctx, "Recording discarded".to_string(), 1400);
+                    self.show_toast(ctx, Toast::ok("Recording discarded").lasting(1400));
                 }
                 RecordingControlAction::StopRequested => {
                     let slug = rec.project_slug;
@@ -635,7 +691,7 @@ impl eframe::App for ResidentTrayApp {
                     let expires = rec.expires_in_hours;
                     if let Some(session) = rec.recorder.stop() {
                         if session.frames.is_empty() {
-                            self.show_toast(ctx, "No frames captured".to_string(), 1600);
+                            self.show_toast(ctx, Toast::err("No frames captured").lasting(1600));
                         } else {
                             self.recording_preview = Some(RecordingPreviewState::new(
                                 session,
@@ -658,11 +714,21 @@ impl eframe::App for ResidentTrayApp {
                 PreviewOutcome::Continue => {
                     self.recording_preview = Some(preview);
                 }
-                PreviewOutcome::Close { toast } => {
-                    if let Some(msg) = toast {
-                        self.show_toast(ctx, msg, 2000);
-                    }
-                    ctx.request_repaint();
+                PreviewOutcome::Close => ctx.request_repaint(),
+                PreviewOutcome::Export { upload } => {
+                    // The preview is gone already; the toast carries the
+                    // progress, and a failure brings the preview back.
+                    let (busy, job) = preview.into_export_job(upload);
+                    self.show_toast(ctx, busy);
+                    let tx = self.tx.clone();
+                    let ctx_bg = ctx.clone();
+                    std::thread::spawn(move || {
+                        let _ = tx.send(match job() {
+                            Ok(toast) => TrayMsg::Toast(toast),
+                            Err((preview, error)) => TrayMsg::ExportFailed(preview, error),
+                        });
+                        ctx_bg.request_repaint();
+                    });
                 }
             }
         }
@@ -674,81 +740,16 @@ impl eframe::App for ResidentTrayApp {
                     self.drop_palette = Some(palette);
                 }
                 PaletteOutcome::Close { toast } => {
-                    if let Some(msg) = toast {
-                        self.show_toast(ctx, msg, 1800);
+                    if let Some(toast) = toast {
+                        self.show_toast(ctx, toast);
                     }
                     ctx.request_repaint();
                 }
             }
         }
 
-        // 2. Non-blocking Floating Toast Viewport (stays 1.6s AFTER overlay vanishes)
-        if let Some((msg, deadline)) = self.toast.clone() {
-            if Instant::now() >= deadline {
-                self.toast = None;
-                let toast_id = egui::ViewportId::from_hash_of("capx_floating_toast");
-                ctx.send_viewport_cmd_to(toast_id, egui::ViewportCommand::Visible(false));
-            } else {
-                let toast_id = egui::ViewportId::from_hash_of("capx_floating_toast");
-                let toast_w = (msg.len() as f32 * 7.5 + 48.0).clamp(190.0, 320.0);
-                let toast_h = 34.0_f32;
-                let toast_target = placement::top_center_on(&self.active_monitor, [toast_w, toast_h], 22.0);
-                let (toast_pos, _) = toast_target.logical_guess(&self.active_monitor);
-                let builder = egui::ViewportBuilder::default()
-                    .with_position(toast_pos)
-                    .with_inner_size([toast_w, toast_h])
-                    .with_visible(true)
-                    .with_decorations(false)
-                    .with_transparent(true)
-                    .with_mouse_passthrough(true)
-                    .with_taskbar(false)
-                    .with_always_on_top();
-
-                ctx.request_repaint_after(Duration::from_millis(50));
-                ctx.show_viewport_immediate(toast_id, builder, |ui_ctx, _class| {
-                    placement::align_viewport(ui_ctx, toast_target, false);
-                    egui::CentralPanel::default()
-                        .frame(
-                            egui::Frame::NONE
-                                .fill(egui::Color32::from_rgba_unmultiplied(15, 23, 42, 238))
-                                .stroke(egui::Stroke::new(
-                                    1.0_f32,
-                                    egui::Color32::from_rgb(51, 65, 85),
-                                ))
-                                .corner_radius(17.0)
-                                .inner_margin(egui::Margin::symmetric(14, 7)),
-                        )
-                        .show(ui_ctx, |ui| {
-                            ui.horizontal_centered(|ui| {
-                                // Crisp vector green checkmark (zero tofu box)
-                                let (chk_rect, _) = ui.allocate_exact_size(
-                                    egui::vec2(14.0, 14.0),
-                                    egui::Sense::hover(),
-                                );
-                                let c = chk_rect.center();
-                                let s = egui::Stroke::new(
-                                    2.0_f32,
-                                    egui::Color32::from_rgb(34, 197, 94),
-                                );
-                                ui.painter().line_segment(
-                                    [c + egui::vec2(-5.0, 0.0), c + egui::vec2(-1.5, 3.5)],
-                                    s,
-                                );
-                                ui.painter().line_segment(
-                                    [c + egui::vec2(-1.5, 3.5), c + egui::vec2(5.0, -4.0)],
-                                    s,
-                                );
-                                ui.label(
-                                    egui::RichText::new(&msg)
-                                        .size(12.5)
-                                        .color(egui::Color32::from_rgb(241, 245, 249)),
-                                );
-                            });
-                        });
-                });
-                ctx.request_repaint_after(Duration::from_millis(50));
-            }
-        }
+        // 2. Floating toast (outlives the overlay)
+        self.toast.ui(ctx, &self.active_monitor);
     }
 }
 
@@ -769,11 +770,15 @@ pub fn run_tray_daemon() -> anyhow::Result<()> {
         }
     };
 
-    std::thread::spawn(|| {
+    #[cfg(windows)]
+    stay_responsive_while_hidden();
+    // A bench run must not repoint capx:// links at the binary under test.
+    if bench.is_none() {
         let _ = crate::register_url_protocol();
-    });
+    }
     updater::cleanup_old_binary();
-    let cfg = AppConfig::load_or_default(&AppConfig::default_config_path());
+    let mut config = ConfigCache::new();
+    let cfg = config.get().clone();
 
     let menu = Menu::new();
     let capture_item = MenuItem::new("Capture Now (Alt+Shift+A / PrtSc)", true, None);
@@ -832,10 +837,11 @@ pub fn run_tray_daemon() -> anyhow::Result<()> {
         }
     }
     let startup_toast = (!taken_hotkeys.is_empty()).then(|| {
-        (
-            format!("Hotkey taken by another app: {}", taken_hotkeys.join(", ")),
-            Instant::now() + Duration::from_secs(6),
-        )
+        Toast::err(format!(
+            "Hotkey taken by another app: {}",
+            taken_hotkeys.join(", ")
+        ))
+        .lasting(6000)
     });
 
     let (tx, rx) = mpsc::channel::<TrayMsg>();
@@ -843,6 +849,7 @@ pub fn run_tray_daemon() -> anyhow::Result<()> {
     let (icon_rgba, icon_size) = build_app_icon_rgba();
     let options = eframe::NativeOptions {
         renderer: eframe::Renderer::Wgpu,
+        wgpu_options: crate::gpu::wgpu_options(),
         viewport: egui::ViewportBuilder::default()
             .with_position([-32000.0, -32000.0])
             .with_inner_size([1.0, 1.0])
@@ -875,7 +882,12 @@ pub fn run_tray_daemon() -> anyhow::Result<()> {
         "CapX Daemon",
         options,
         Box::new(move |cc| {
-            install_unicode_font(&cc.egui_ctx);
+            // Reading the font file must not hold up the tray icon.
+            let font_ctx = cc.egui_ctx.clone();
+            std::thread::spawn(move || {
+                install_unicode_font(&font_ctx);
+                font_ctx.request_repaint();
+            });
             let ctx1 = cc.egui_ctx.clone();
             let tx1 = tx.clone();
             TrayIconEvent::set_event_handler(Some(move |ev| {
@@ -937,11 +949,14 @@ pub fn run_tray_daemon() -> anyhow::Result<()> {
 
             let ctx4 = cc.egui_ctx.clone();
             let tx4 = tx.clone();
+            let (drop_sync_wake, wake_rx) = mpsc::channel::<()>();
             std::thread::spawn(move || {
+                let mut config = ConfigCache::new();
                 let mut cached_client: Option<(String, String, capx_sync::MyDayClient)> = None;
                 let mut last_sig: Option<(Option<String>, usize)> = None;
+                let mut interval = DROP_POLL_MIN;
                 loop {
-                    let cfg = AppConfig::load_or_default(&AppConfig::default_config_path());
+                    let cfg = config.get();
                     let token_opt = cfg.api_token.clone().filter(|t| !t.trim().is_empty());
                     if let Some(token) = token_opt {
                         let need_rebuild = cached_client
@@ -952,17 +967,23 @@ pub fn run_tray_daemon() -> anyhow::Result<()> {
                                 .ok()
                                 .map(|c| (cfg.server_url.clone(), token, c));
                         }
+                        let mut changed = false;
                         if let Some((_, _, client)) = &cached_client
                             && let Ok(items) = client.list_drops(30)
                         {
                             let sig = (items.first().map(|d| d.id.clone()), items.len());
                             if last_sig.as_ref() != Some(&sig) {
                                 last_sig = Some(sig);
+                                changed = true;
                                 let _ = tx4.send(TrayMsg::DropsSynced(items));
                                 ctx4.request_repaint();
                             }
                         }
-                        std::thread::sleep(Duration::from_secs(10));
+                        // Poll fast while drops are moving or the palette was
+                        // just opened, and ever slower while nothing happens.
+                        let woken = wake_rx.recv_timeout(interval).is_ok();
+                        while wake_rx.try_recv().is_ok() {}
+                        interval = next_drop_poll_interval(interval, changed || woken);
                     } else {
                         cached_client = None;
                         std::thread::sleep(Duration::from_secs(15));
@@ -981,6 +1002,14 @@ pub fn run_tray_daemon() -> anyhow::Result<()> {
                 is_primary: true,
             });
             let capture_worker = CaptureWorker::spawn(tx.clone(), cc.egui_ctx.clone());
+            let export_queue = {
+                let tx = tx.clone();
+                let ctx = cc.egui_ctx.clone();
+                ExportQueue::spawn(move |toast| {
+                    let _ = tx.send(TrayMsg::Toast(toast));
+                    ctx.request_repaint();
+                })
+            };
             Ok(Box::new(ResidentTrayApp {
                 _tray: Some(tray),
                 _hotkey_mgr: Some(hotkey_mgr),
@@ -990,11 +1019,14 @@ pub fn run_tray_daemon() -> anyhow::Result<()> {
                 tx,
                 rx,
                 save_root,
+                config,
+                drop_sync_wake,
                 overlay: None,
                 overlay_bounds: NativeRect::of_monitor(&initial_monitor)
                     .logical_guess(&initial_monitor),
                 overlay_prealign: None,
                 capture_worker,
+                export_queue,
                 requested_generation: 0,
                 session: None,
                 active_monitor: initial_monitor,
@@ -1002,16 +1034,68 @@ pub fn run_tray_daemon() -> anyhow::Result<()> {
                 bench,
                 pinned_windows: Vec::new(),
                 next_pin_id: 0,
-                toast: startup_toast,
+                toast: ToastView::starting_with(startup_toast),
                 active_recording: None,
                 recording_preview: None,
                 drop_palette: None,
                 last_seen_drop_id: None,
                 drops_initialized: false,
+                drops_cache: Vec::new(),
             }))
         }),
     )
     .map_err(|e| anyhow::anyhow!("tray daemon error: {e}"))
+}
+
+const DROP_POLL_MIN: Duration = Duration::from_secs(10);
+const DROP_POLL_MAX: Duration = Duration::from_secs(120);
+
+/// Back to the fastest pace after activity, otherwise twice as slow, capped.
+fn next_drop_poll_interval(current: Duration, active: bool) -> Duration {
+    if active {
+        DROP_POLL_MIN
+    } else {
+        (current * 2).min(DROP_POLL_MAX)
+    }
+}
+
+/// Windows runs a process whose windows are all hidden at efficiency QoS
+/// (slow cores, low clock), which is exactly a tray app waiting for its
+/// hotkey. Opt out so the first capture after a long idle is not sluggish.
+#[cfg(windows)]
+fn stay_responsive_while_hidden() {
+    const PROCESS_POWER_THROTTLING: i32 = 4;
+    const EXECUTION_SPEED: u32 = 0x1;
+    #[repr(C)]
+    struct PowerThrottlingState {
+        version: u32,
+        control_mask: u32,
+        state_mask: u32,
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentProcess() -> isize;
+        fn SetProcessInformation(
+            process: isize,
+            class: i32,
+            info: *const std::ffi::c_void,
+            size: u32,
+        ) -> i32;
+    }
+    // Controlling execution speed with the throttle bit cleared = never throttle.
+    let state = PowerThrottlingState {
+        version: 1,
+        control_mask: EXECUTION_SPEED,
+        state_mask: 0,
+    };
+    unsafe {
+        SetProcessInformation(
+            GetCurrentProcess(),
+            PROCESS_POWER_THROTTLING,
+            (&raw const state).cast(),
+            size_of::<PowerThrottlingState>() as u32,
+        );
+    }
 }
 
 fn spawn_subcommand(arg: &str) {

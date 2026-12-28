@@ -2,6 +2,7 @@ pub mod video;
 
 use std::io::Cursor;
 use std::path::Path;
+use std::sync::OnceLock;
 
 use ab_glyph::{Font, FontArc, PxScale, ScaleFont};
 use capx_core::{Annotation, AnnotationKind, Color, Point, Rect, skitch_arrow_polygon};
@@ -52,7 +53,7 @@ impl Default for BeautifyConfig {
 
 /// Renders non-destructive vector annotations onto a cropped RGBA image.
 pub fn render_composite(
-    base: &RgbaImage,
+    base: RgbaImage,
     annotations: &[Annotation],
     crop_offset: Point,
     beautify: &BeautifyConfig,
@@ -63,7 +64,7 @@ pub fn render_composite(
         return Err(RenderError::InvalidDimensions(width, height));
     }
 
-    let mut working = base.clone();
+    let mut working = base;
 
     // Pass 1: Pixel-level redaction effects (Blur / Pixelate) before vector strokes.
     for ann in annotations {
@@ -96,7 +97,13 @@ pub fn render_composite(
         .ok_or(RenderError::InvalidDimensions(width, height))?;
 
     // Pass 3: Render Text & StepCounter labels with system font via ab_glyph.
-    if let Some(font) = load_system_font() {
+    let has_labels = annotations.iter().any(|a| {
+        matches!(
+            a.kind,
+            AnnotationKind::Text { .. } | AnnotationKind::StepCounter { .. }
+        )
+    });
+    if has_labels && let Some(font) = system_font() {
         for ann in annotations {
             match &ann.kind {
                 AnnotationKind::Text {
@@ -116,11 +123,11 @@ pub fn render_composite(
                         (-0.7, 0.7),
                         (0.7, 0.7),
                     ] {
-                        draw_text(&mut result, &font, content, tx + ox, ty + oy, *font_size, Color::WHITE);
+                        draw_text(&mut result, font, content, tx + ox, ty + oy, *font_size, Color::WHITE);
                     }
                     draw_text(
                         &mut result,
-                        &font,
+                        font,
                         content,
                         tx,
                         ty,
@@ -140,7 +147,7 @@ pub fn render_composite(
                     let text_w: f32 = label.chars().map(|ch| scaled.h_advance(scaled.glyph_id(ch))).sum();
                     draw_text(
                         &mut result,
-                        &font,
+                        font,
                         &label,
                         center.x - crop_offset.x - text_w * 0.5,
                         center.y - crop_offset.y - (scaled.ascent() * 0.55),
@@ -168,7 +175,13 @@ pub fn encode_image(img: &RgbaImage, format: ExportFormat) -> Result<Vec<u8>, Re
         ExportFormat::Webp => ImageFormat::WebP,
         ExportFormat::Jpeg => ImageFormat::Jpeg,
     };
-    image::DynamicImage::ImageRgba8(img.clone()).write_to(&mut buf, image_fmt)?;
+    match format {
+        // JPEG has no alpha channel, so it needs a converted copy.
+        ExportFormat::Jpeg => {
+            image::DynamicImage::ImageRgba8(img.clone()).write_to(&mut buf, image_fmt)?
+        }
+        ExportFormat::Png | ExportFormat::Webp => img.write_to(&mut buf, image_fmt)?,
+    }
     Ok(buf.into_inner())
 }
 
@@ -465,6 +478,12 @@ fn lerp(a: u8, b: u8, t: f32) -> u8 {
     ((a as f32) + ((b as f32) - (a as f32)) * t).round().clamp(0.0, 255.0) as u8
 }
 
+/// The label font, read from disk once per process.
+fn system_font() -> Option<&'static FontArc> {
+    static FONT: OnceLock<Option<FontArc>> = OnceLock::new();
+    FONT.get_or_init(load_system_font).as_ref()
+}
+
 fn load_system_font() -> Option<FontArc> {
     let candidates = [
         r"C:\Windows\Fonts\segoeuib.ttf",
@@ -538,7 +557,7 @@ mod tests {
             },
             StrokeStyle::default(),
         );
-        let out = render_composite(&base, &[arrow], Point::new(0.0, 0.0), &BeautifyConfig::default())
+        let out = render_composite(base, &[arrow], Point::new(0.0, 0.0), &BeautifyConfig::default())
             .unwrap();
         assert_eq!(out.dimensions(), (200, 150));
         // Skitch arrowhead body should be painted red
@@ -567,7 +586,7 @@ mod tests {
             },
             StrokeStyle::default(),
         );
-        let out = render_composite(&base, &[ann], Point::new(0.0, 0.0), &BeautifyConfig::default())
+        let out = render_composite(base, &[ann], Point::new(0.0, 0.0), &BeautifyConfig::default())
             .unwrap();
         let p0 = out.get_pixel(0, 0);
         let p1 = out.get_pixel(5, 5);

@@ -3,10 +3,16 @@
 mod autostart;
 mod capture_worker;
 mod cloak;
+mod config_cache;
 mod drop_ui;
+mod gpu;
+mod motion;
 mod overlay;
 mod placement;
 mod recorder_ui;
+#[cfg(windows)]
+mod registry;
+mod toast;
 mod tray;
 
 use arboard::Clipboard;
@@ -260,6 +266,7 @@ fn run_overlay(cfg: AppConfig) -> anyhow::Result<()> {
     // Hidden until first wgpu/Metal/DX12 frame is ready to avoid any flash on open.
     let options = eframe::NativeOptions {
         renderer: eframe::Renderer::Wgpu,
+        wgpu_options: gpu::wgpu_options(),
         viewport: egui::ViewportBuilder::default()
             .with_position(pos)
             .with_inner_size(size)
@@ -323,6 +330,7 @@ fn open_remote_image(uri: &str, cfg: AppConfig) -> anyhow::Result<()> {
     };
     let options = eframe::NativeOptions {
         renderer: eframe::Renderer::Wgpu,
+        wgpu_options: gpu::wgpu_options(),
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([win_w, win_h])
             .with_resizable(false)
@@ -386,32 +394,12 @@ fn percent_decode(input: &str) -> String {
 pub fn register_url_protocol() -> anyhow::Result<()> {
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
-        use std::process::Command;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let exe = std::env::current_exe()?;
-        let exe_str = exe.display().to_string();
-        let cmd_val = format!("\"{exe_str}\" open-url \"%1\"");
-
-        let _ = Command::new("reg")
-            .args(["add", r"HKCU\Software\Classes\capx", "/ve", "/d", "URL:CapX Protocol", "/f"])
-            .creation_flags(CREATE_NO_WINDOW)
-            .status();
-        let _ = Command::new("reg")
-            .args(["add", r"HKCU\Software\Classes\capx", "/v", "URL Protocol", "/d", "", "/f"])
-            .creation_flags(CREATE_NO_WINDOW)
-            .status();
-        let _ = Command::new("reg")
-            .args([
-                "add",
-                r"HKCU\Software\Classes\capx\shell\open\command",
-                "/ve",
-                "/d",
-                &cmd_val,
-                "/f",
-            ])
-            .creation_flags(CREATE_NO_WINDOW)
-            .status();
+        let command = format!("\"{}\" open-url \"%1\"", exe.display());
+        let key = r"Software\Classes\capx";
+        let _ = registry::set_string(key, None, "URL:CapX Protocol");
+        let _ = registry::set_string(key, Some("URL Protocol"), "");
+        let _ = registry::set_string(&format!(r"{key}\shell\open\command"), None, &command);
     }
     Ok(())
 }
@@ -420,6 +408,7 @@ fn run_settings_window(mut cfg: AppConfig) -> anyhow::Result<()> {
     let (icon_rgba, icon_size) = tray::build_app_icon_rgba();
     let options = eframe::NativeOptions {
         renderer: eframe::Renderer::Wgpu,
+        wgpu_options: gpu::wgpu_options(),
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([400.0, 230.0])
             .with_resizable(false)
@@ -433,9 +422,13 @@ fn run_settings_window(mut cfg: AppConfig) -> anyhow::Result<()> {
 
     let mut server = cfg.server_url.clone();
     let mut token = cfg.api_token.clone().unwrap_or_default();
-    let mut saved_msg: Option<String> = None;
+    // Outcome of the last save: message, whether it failed, and when.
+    let mut saved_msg: Option<(String, bool, std::time::Instant)> = None;
+    let mut intro = motion::Fade::default();
+    let mut saved_fade = motion::Fade::default();
 
     eframe::run_simple_native("CapX Settings", options, move |ctx, _frame| {
+        let appear = intro.tick(ctx, true, motion::SLOW);
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::NONE
@@ -443,6 +436,8 @@ fn run_settings_window(mut cfg: AppConfig) -> anyhow::Result<()> {
                     .inner_margin(egui::Margin::same(18)),
             )
             .show(ctx, |ui| {
+                ui.set_opacity(appear);
+                ui.add_space(8.0 * (1.0 - appear));
                 ui.visuals_mut().extreme_bg_color = egui::Color32::from_rgb(30, 41, 59);
                 ui.label(
                     egui::RichText::new("CapX Server & API Token")
@@ -476,29 +471,53 @@ fn run_settings_window(mut cfg: AppConfig) -> anyhow::Result<()> {
                 );
                 ui.add_space(12.0);
                 ui.horizontal(|ui| {
-                    let save_btn = egui::Button::new(
-                        egui::RichText::new("Save").strong().color(egui::Color32::WHITE),
-                    )
-                    .min_size(egui::vec2(88.0, 30.0))
-                    .fill(egui::Color32::from_rgb(16, 185, 129))
-                    .corner_radius(6.0);
-                    if ui.add(save_btn).clicked() {
+                    let save_btn = motion::Btn::new("Save")
+                        .fg(egui::Color32::WHITE)
+                        .min_size(egui::vec2(88.0, 30.0))
+                        .fill(egui::Color32::from_rgb(16, 185, 129));
+                    if save_btn.show(ui).clicked() {
                         cfg.server_url = server.trim().to_string();
                         cfg.api_token = if token.trim().is_empty() {
                             None
                         } else {
                             Some(token.trim().to_string())
                         };
-                        match cfg.save(&AppConfig::default_config_path()) {
-                            Ok(()) => saved_msg = Some("✓ Saved!".to_string()),
-                            Err(e) => saved_msg = Some(format!("Error: {e}")),
-                        }
+                        let now = std::time::Instant::now();
+                        saved_msg = Some(match cfg.save(&AppConfig::default_config_path()) {
+                            Ok(()) => ("Saved".to_string(), false, now),
+                            Err(e) => (format!("Error: {e}"), true, now),
+                        });
                     }
-                    if let Some(m) = &saved_msg {
-                        ui.label(
-                            egui::RichText::new(m)
-                                .color(egui::Color32::from_rgb(134, 239, 172)),
-                        );
+                    // A success confirms itself and leaves; an error stays put.
+                    let showing = saved_msg
+                        .as_ref()
+                        .is_some_and(|(_, failed, at)| *failed || at.elapsed().as_secs_f32() < 2.4);
+                    let saved_t = saved_fade.tick(ctx, showing, motion::BASE);
+                    if let Some((msg, failed, at)) = &saved_msg
+                        && saved_fade.visible()
+                    {
+                        if showing && !failed {
+                            ctx.request_repaint_after(std::time::Duration::from_millis(2400));
+                        }
+                        ui.scope(|ui| {
+                            ui.multiply_opacity(saved_t);
+                            ui.add_space(6.0 * (1.0 - saved_t));
+                            let (icon, _) =
+                                ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
+                            let drawn = motion::progress_since(ctx, *at, 0.0, 0.28)
+                                .map_or(1.0, motion::ease_out);
+                            let color = if *failed {
+                                egui::Color32::from_rgb(252, 165, 165)
+                            } else {
+                                egui::Color32::from_rgb(134, 239, 172)
+                            };
+                            if *failed {
+                                motion::cross(ui.painter(), icon.center(), color, drawn);
+                            } else {
+                                motion::check(ui.painter(), icon.center(), color, drawn);
+                            }
+                            ui.label(egui::RichText::new(msg).color(color));
+                        });
                     }
                 });
             });

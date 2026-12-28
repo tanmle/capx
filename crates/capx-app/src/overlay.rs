@@ -16,12 +16,14 @@ use capx_sync::{
 use eframe::egui;
 
 use crate::capture_worker::Shot;
+use crate::motion::{self, Btn, Fade};
 use crate::placement::{self, NativeRect};
+use crate::toast::Toast;
 
 #[derive(Debug, Clone)]
 pub enum OverlayOutcome {
     Continue,
-    Close { toast: Option<String> },
+    Close { toast: Option<Toast> },
     Pin { image: image::RgbaImage },
     /// Move the overlay to the next (`step > 0`) or previous screen.
     SwitchMonitor { step: i32 },
@@ -65,6 +67,17 @@ enum SelectionHandle {
     L,
 }
 
+impl SelectionHandle {
+    fn cursor(self) -> egui::CursorIcon {
+        match self {
+            Self::TL | Self::BR => egui::CursorIcon::ResizeNwSe,
+            Self::TR | Self::BL => egui::CursorIcon::ResizeNeSw,
+            Self::T | Self::B => egui::CursorIcon::ResizeVertical,
+            Self::L | Self::R => egui::CursorIcon::ResizeHorizontal,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AnnHandle {
     Start,
@@ -79,15 +92,128 @@ enum AnnHandle {
 enum JobDone {
     /// Finished: close the overlay and show this toast.
     Toast(String),
-    /// Failed or found nothing: stay open and show this status.
-    Status(String),
+    /// Stay open and show this status.
+    Status(Tone, String),
     /// Sensitive regions to pixelate, in logical overlay coordinates.
     PiiBoxes(Vec<Rect>),
 }
 
+/// How an in-overlay status message reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Tone {
+    Good,
+    Busy,
+    Bad,
+}
+
+/// The message at the top of the overlay.
+struct Status {
+    text: String,
+    tone: Tone,
+    since: Instant,
+    /// When it fades away; `None` while the work it reports is running.
+    until: Option<Instant>,
+}
+
+/// Animation state of the overlay. Reset for every capture, so nothing from
+/// the previous one is still mid-flight when the window reappears.
+struct OverlayMotion {
+    /// The dim settling over the frozen screen.
+    intro: Fade,
+    hint: Fade,
+    /// Dim deepening once there is a selection to set off.
+    dim: Fade,
+    handles: Fade,
+    tools: Fade,
+    style: Fade,
+    project: Fade,
+    token: Fade,
+    text: Fade,
+    status: Fade,
+    /// Annotations that pop in: id, when they were added, start delay.
+    births: Vec<(u128, Instant, f32)>,
+}
+
+impl Default for OverlayMotion {
+    fn default() -> Self {
+        Self {
+            intro: Fade::default(),
+            hint: Fade::at(true),
+            dim: Fade::default(),
+            handles: Fade::default(),
+            tools: Fade::default(),
+            style: Fade::default(),
+            project: Fade::default(),
+            token: Fade::default(),
+            text: Fade::default(),
+            status: Fade::default(),
+            births: Vec::new(),
+        }
+    }
+}
+
+impl OverlayMotion {
+    /// Progress of `ann`'s pop-in, or `None` if it is not animating.
+    fn pop_in(&self, ctx: &egui::Context, ann: &Annotation) -> Option<f32> {
+        let id = ann.id.as_u128();
+        let (_, born, delay) = self.births.iter().find(|b| b.0 == id)?;
+        motion::progress_since(ctx, *born, *delay, 0.22)
+    }
+}
+
+/// `ann` as it looks `t` of the way through its pop-in.
+fn popped(ann: &Annotation, t: f32) -> Annotation {
+    let mut out = ann.clone();
+    if let AnnotationKind::StepCounter { radius, .. } = &mut out.kind {
+        *radius *= motion::spring(t).max(0.05);
+    }
+    out
+}
+
+/// Runs exports that outlive the overlay (it closes at once, the work goes
+/// on) one at a time, in the order they were requested.
+#[derive(Clone)]
+pub struct ExportQueue {
+    jobs: mpsc::Sender<ExportJob>,
+}
+
+type ExportJob = Box<dyn FnOnce() -> Option<Toast> + Send>;
+
+impl ExportQueue {
+    /// `on_done` receives the toast a finished job wants shown, if any.
+    pub fn spawn(on_done: impl Fn(Toast) + Send + 'static) -> Self {
+        let (jobs, inbox) = mpsc::channel::<ExportJob>();
+        std::thread::spawn(move || {
+            while let Ok(job) = inbox.recv() {
+                if let Some(toast) = job() {
+                    on_done(toast);
+                }
+            }
+        });
+        Self { jobs }
+    }
+
+    fn run(&self, job: impl FnOnce() -> Option<Toast> + Send + 'static) {
+        let _ = self.jobs.send(Box::new(job));
+    }
+}
+
+fn set_clipboard_image(img: image::RgbaImage) -> Result<(), String> {
+    let (w, h) = img.dimensions();
+    let data = ImageData {
+        width: w as usize,
+        height: h as usize,
+        bytes: Cow::Owned(img.into_raw()),
+    };
+    Clipboard::new()
+        .and_then(|mut cb| cb.set_image(data))
+        .map_err(|e| e.to_string())
+}
+
 pub struct CapxOverlayApp {
     frame: Arc<CapturedFrame>,
-    texture_image: Arc<egui::ColorImage>,
+    /// Pixels waiting for the first frame to upload them.
+    pending_texture: Option<egui::ColorImage>,
     texture: Option<egui::TextureHandle>,
     config: AppConfig,
     doc: AnnotationDocument,
@@ -132,11 +258,15 @@ pub struct CapxOverlayApp {
     pending_text_pos: Option<Point>,
     pending_text_buf: String,
     pending_text_edit_idx: Option<usize>,
-    status_message: Option<String>,
+    status: Option<Status>,
+    fx: OverlayMotion,
     shown: bool,
     close_at: Option<Instant>,
     /// The one slow job (upload, OCR, PII scan) running off the UI thread.
     job_rx: Option<mpsc::Receiver<JobDone>>,
+    /// Set by the tray daemon, which outlives the overlay; a standalone
+    /// overlay exits on close and so must finish its exports first.
+    export_queue: Option<ExportQueue>,
 
     // Multi-monitor placement
     /// Where the overlay window must sit (native desktop units); `None` = free window.
@@ -148,12 +278,12 @@ pub struct CapxOverlayApp {
 }
 
 impl CapxOverlayApp {
-    pub fn new(shot: Shot, config: AppConfig) -> Self {
+    pub fn new(mut shot: Shot, config: AppConfig) -> Self {
         let server_input = config.server_url.clone();
         let token_input = config.api_token.clone().unwrap_or_default();
         Self {
+            pending_texture: Some(shot.take_texture()),
             frame: shot.frame,
-            texture_image: shot.texture,
             texture: None,
             config,
             doc: AnnotationDocument::new(),
@@ -189,10 +319,12 @@ impl CapxOverlayApp {
             pending_text_pos: None,
             pending_text_buf: String::new(),
             pending_text_edit_idx: None,
-            status_message: None,
+            status: None,
+            fx: OverlayMotion::default(),
             shown: false,
             close_at: None,
             job_rx: None,
+            export_queue: None,
             target: None,
             align_wait: 0,
             screen_badge: None,
@@ -208,6 +340,9 @@ impl CapxOverlayApp {
         let mut app = Self::new(shot, config);
         app.select_full_on_first_frame = true;
         app.is_remote_editor = true;
+        // The editor opens straight onto a full selection: nothing to fade in.
+        app.fx.intro.snap(true);
+        app.fx.hint.snap(false);
         app.remote_code = remote_code.clone();
         if !annotations.is_empty() {
             app.pending_remote_annotations = Some(annotations.clone());
@@ -239,15 +374,21 @@ impl CapxOverlayApp {
 
     pub fn ensure_texture(&mut self, ctx: &egui::Context) -> &egui::TextureHandle {
         self.texture.get_or_insert_with(|| {
-            ctx.load_texture(
-                "captured_screen",
-                egui::ImageData::Color(Arc::clone(&self.texture_image)),
-                egui::TextureOptions::NEAREST,
-            )
+            let image = self.pending_texture.take().unwrap_or_else(|| {
+                let frame = &self.frame.image;
+                let size = [frame.width() as usize, frame.height() as usize];
+                egui::ColorImage::from_rgba_unmultiplied(size, frame.as_raw())
+            });
+            ctx.load_texture("captured_screen", image, egui::TextureOptions::NEAREST)
         })
     }
 
-    fn render_selected_region(&self, scale: f32) -> anyhow::Result<image::RgbaImage> {
+    /// Everything needed to render the selection, detached from `self` so it
+    /// can run on another thread.
+    fn export_job(
+        &self,
+        scale: f32,
+    ) -> impl FnOnce() -> anyhow::Result<image::RgbaImage> + Send + 'static {
         let sel = self.selection.unwrap_or_else(|| {
             Rect::new(
                 0.0,
@@ -256,42 +397,67 @@ impl CapxOverlayApp {
                 self.frame.image.height() as f32 / scale,
             )
         });
-
         let phys_rect = sel.to_physical(scale);
-        let cropped = self.frame.crop(phys_rect);
-
         let scaled_annotations: Vec<Annotation> = self
             .doc
             .items()
             .iter()
             .map(|a| scale_annotation(a, scale))
             .collect();
-
-        let offset = Point::new(phys_rect.x, phys_rect.y);
-        let rendered = render_composite(&cropped, &scaled_annotations, offset, &self.beautify)?;
-        Ok(rendered)
+        let frame = Arc::clone(&self.frame);
+        let beautify = self.beautify.clone();
+        move || {
+            let offset = Point::new(phys_rect.x, phys_rect.y);
+            let cropped = frame.crop(phys_rect);
+            Ok(render_composite(cropped, &scaled_annotations, offset, &beautify)?)
+        }
     }
 
-    fn copy_to_clipboard(&mut self, scale: f32) -> bool {
-        match self.render_selected_region(scale) {
-            Ok(img) => {
-                let (w, h) = img.dimensions();
-                if let Ok(mut cb) = Clipboard::new() {
-                    let data = ImageData {
-                        width: w as usize,
-                        height: h as usize,
-                        bytes: Cow::Owned(img.into_raw()),
-                    };
-                    if cb.set_image(data).is_ok() {
-                        self.status_message = Some("Copied image to clipboard".to_string());
-                        return true;
-                    }
-                }
-                false
-            }
+    fn render_selected_region(&self, scale: f32) -> anyhow::Result<image::RgbaImage> {
+        self.export_job(scale)()
+    }
+
+    /// Shows `text` at the top of the overlay. Busy messages stay until
+    /// replaced; the others fade away on their own.
+    fn say(&mut self, tone: Tone, text: impl Into<String>) {
+        let now = Instant::now();
+        let hold = match tone {
+            Tone::Busy => None,
+            Tone::Good => Some(Duration::from_millis(2600)),
+            Tone::Bad => Some(Duration::from_millis(4200)),
+        };
+        // An update in the same tone keeps its icon instead of redrawing it.
+        let since = match &self.status {
+            Some(s) if s.tone == tone => s.since,
+            _ => now,
+        };
+        self.status = Some(Status {
+            text: text.into(),
+            tone,
+            since,
+            until: hold.map(|d| now + d),
+        });
+    }
+
+    /// Copies the selection to the clipboard. Returns the outcome to close
+    /// the overlay with, or `None` if the copy failed and it should stay open.
+    fn copy_to_clipboard(&mut self, scale: f32) -> Option<OverlayOutcome> {
+        let render = self.export_job(scale);
+        let copy = move || render().map_err(|e| e.to_string()).and_then(set_clipboard_image);
+        if let Some(queue) = &self.export_queue {
+            // Confirm at once; only a failure needs a second word.
+            queue.run(move || copy().err().map(|e| Toast::err(format!("Copy failed: {e}"))));
+            return Some(OverlayOutcome::Close {
+                toast: Some(Toast::ok("Copied to clipboard")),
+            });
+        }
+        match copy() {
+            Ok(()) => Some(OverlayOutcome::Close {
+                toast: Some(Toast::ok("Copied to clipboard")),
+            }),
             Err(e) => {
-                self.status_message = Some(format!("Copy failed: {e}"));
-                false
+                self.say(Tone::Bad, format!("Copy failed: {e}"));
+                None
             }
         }
     }
@@ -307,32 +473,60 @@ impl CapxOverlayApp {
         }
     }
 
-    fn save_local(&mut self, scale: f32) {
-        match self
-            .render_selected_region(scale)
-            .and_then(|img| Ok((img.width(), img.height(), encode_image(&img, ExportFormat::Png)?)))
-        {
-            Ok((w, h, bytes)) => match save_local_capture(&self.config, &bytes, "png", w, h, None) {
-                Ok(rec) => {
-                    let _ = self.config.save(&AppConfig::default_config_path());
-                    self.status_message =
-                        Some(format!("Saved: {}", rec.local_path.display()));
-                }
-                Err(e) => self.status_message = Some(format!("Save failed: {e}")),
-            },
-            Err(e) => self.status_message = Some(format!("Render failed: {e}")),
+    fn save_local(&mut self, ctx: &egui::Context, scale: f32) {
+        if self.job_rx.is_some() {
+            return;
         }
+        let render = self.export_job(scale);
+        let config = self.config.clone();
+        // Saving to disk all but always works, so say so now; the path (or
+        // the rare failure) replaces this message when the write returns.
+        let saved = format!("Saved to {}", config.registry.active().name);
+        self.start_job(ctx, Tone::Good, &saved, move || {
+            let encoded = render().and_then(|img| {
+                Ok((img.width(), img.height(), encode_image(&img, ExportFormat::Png)?))
+            });
+            let (w, h, bytes) = match encoded {
+                Ok(v) => v,
+                Err(e) => return JobDone::Status(Tone::Bad, format!("Render failed: {e}")),
+            };
+            match save_local_capture(&config, &bytes, "png", w, h, None) {
+                Ok(rec) => {
+                    let _ = config.save(&AppConfig::default_config_path());
+                    JobDone::Status(Tone::Good, format!("Saved: {}", rec.local_path.display()))
+                }
+                Err(e) => JobDone::Status(Tone::Bad, format!("Save failed: {e}")),
+            }
+        });
     }
 
-    pub fn reload_frame(&mut self, shot: Shot, config: AppConfig) {
-        if let Some(tex) = &mut self.texture {
-            tex.set(
-                egui::ImageData::Color(Arc::clone(&shot.texture)),
-                egui::TextureOptions::NEAREST,
-            );
+    /// Lets copies finish after the overlay has closed. Only for hosts that
+    /// keep running once it does.
+    pub fn set_export_queue(&mut self, queue: ExportQueue) {
+        self.export_queue = Some(queue);
+    }
+
+    /// Drops the screenshot (pixels, GPU texture, edit history) while the
+    /// overlay is hidden. `reload_frame` brings it back to life.
+    pub fn release_frame(&mut self) {
+        self.texture = None;
+        self.pending_texture = None;
+        self.frame = Arc::new(CapturedFrame {
+            monitor: self.frame.monitor.clone(),
+            image: image::RgbaImage::new(1, 1),
+        });
+        self.doc.clear();
+        self.freehand_points = Vec::new();
+        self.job_rx = None;
+    }
+
+    pub fn reload_frame(&mut self, mut shot: Shot, config: AppConfig) {
+        let image = shot.take_texture();
+        match &mut self.texture {
+            Some(tex) => tex.set(image, egui::TextureOptions::NEAREST),
+            None => self.pending_texture = Some(image),
         }
         self.frame = shot.frame;
-        self.texture_image = shot.texture;
         self.config = config;
         self.doc.clear();
         self.selection = None;
@@ -351,7 +545,8 @@ impl CapxOverlayApp {
         self.pending_text_pos = None;
         self.pending_text_buf.clear();
         self.pending_text_edit_idx = None;
-        self.status_message = None;
+        self.status = None;
+        self.fx = OverlayMotion::default();
         self.shown = false;
         self.close_at = None;
         self.job_rx = None;
@@ -423,14 +618,17 @@ impl CapxOverlayApp {
         }
     }
 
-    fn start_upload_to_myday(&mut self, ctx: &egui::Context, scale: f32) {
+    /// Uploads the selection. Where the host outlives the overlay, returns
+    /// the outcome to close with right away and uploads behind a toast;
+    /// otherwise the overlay stays open until the link is ready.
+    fn start_upload_to_myday(&mut self, ctx: &egui::Context, scale: f32) -> Option<OverlayOutcome> {
         if self.job_rx.is_some() {
-            return;
+            return None;
         }
         let Some(token) = self.config.api_token.clone().filter(|t| !t.trim().is_empty()) else {
             self.show_token_popup = true;
-            self.status_message = Some("Please enter your API token to upload".to_string());
-            return;
+            self.say(Tone::Bad, "Please enter your API token to upload");
+            return None;
         };
         let sel = self.selection.unwrap_or_else(|| {
             Rect::new(
@@ -473,19 +671,8 @@ impl CapxOverlayApp {
         let remote_code = self.remote_code.clone();
         let config_clone = self.config.clone();
         let expires_in_hours = self.expires_in_hours;
-        let (tx, rx) = mpsc::channel();
-        self.job_rx = Some(rx);
-        self.status_message = Some("Uploading...".to_string());
-        let ctx_bg = ctx.clone();
 
-        std::thread::spawn(move || {
-            let done = |res: Result<String, String>| {
-                let _ = tx.send(match res {
-                    Ok(msg) => JobDone::Toast(msg),
-                    Err(msg) => JobDone::Status(msg),
-                });
-                ctx_bg.request_repaint();
-            };
+        let work = move || -> Result<String, String> {
             let has_annotations = !local_phys_anns.is_empty();
             let base_bytes_opt = has_annotations
                 .then(|| encode_image(&base_cropped, ExportFormat::Webp).ok())
@@ -498,7 +685,7 @@ impl CapxOverlayApp {
                 .map(|r| r.full_text)
                 .filter(|t| !t.trim().is_empty());
             let rendered = render_composite(
-                &base_cropped,
+                base_cropped,
                 &local_phys_anns,
                 Point::new(0.0, 0.0),
                 &beautify,
@@ -508,10 +695,10 @@ impl CapxOverlayApp {
             });
             let (w, h, bytes) = match rendered {
                 Ok(v) => v,
-                Err(e) => return done(Err(format!("Render failed: {e}"))),
+                Err(e) => return Err(format!("Render failed: {e}")),
             };
 
-            let res = if let Some(code) = remote_code {
+            if let Some(code) = remote_code {
                 MyDayClient::new(&server_url, token)
                     .and_then(|c| c.update_by_code(&code, &bytes, w, h, anns_json_opt.as_deref()))
                     .map(|updated| {
@@ -556,24 +743,44 @@ impl CapxOverlayApp {
                                 .trim_start_matches("https://");
                             format!("Link copied: {short_display}")
                         })
-                        .map_err(|e| format!("Upload failed: {e}")),
+                        .map_err(|e| format!("Upload failed (saved locally): {e}")),
                     Err(e) => Err(format!("Local save failed: {e}")),
                 }
-            };
-            done(res);
+            }
+        };
+
+        // The remote editor replaces an existing link, so it waits for the
+        // server's word; a fresh capture does not need to.
+        if let Some(queue) = self.export_queue.as_ref().filter(|_| !self.is_remote_editor) {
+            queue.run(move || {
+                Some(match work() {
+                    Ok(msg) => Toast::ok(msg).lasting(2600),
+                    Err(e) => Toast::err(e),
+                })
+            });
+            return Some(OverlayOutcome::Close {
+                toast: Some(Toast::busy("Uploading...")),
+            });
+        }
+
+        self.start_job(ctx, Tone::Busy, "Uploading...", move || match work() {
+            Ok(msg) => JobDone::Toast(msg),
+            Err(msg) => JobDone::Status(Tone::Bad, msg),
         });
+        None
     }
 
     /// Runs `job` on its own thread; its result is picked up by the next frames.
     fn start_job(
         &mut self,
         ctx: &egui::Context,
+        tone: Tone,
         status: &str,
         job: impl FnOnce() -> JobDone + Send + 'static,
     ) {
         let (tx, rx) = mpsc::channel();
         self.job_rx = Some(rx);
-        self.status_message = Some(status.to_string());
+        self.say(tone, status);
         let ctx_bg = ctx.clone();
         std::thread::spawn(move || {
             let _ = tx.send(job());
@@ -588,16 +795,16 @@ impl CapxOverlayApp {
         let img = match self.render_selected_region(scale) {
             Ok(img) => img,
             Err(e) => {
-                self.status_message = Some(format!("OCR failed: {e}"));
+                self.say(Tone::Bad, format!("OCR failed: {e}"));
                 return;
             }
         };
-        self.start_job(ctx, "Reading text...", move || {
+        self.start_job(ctx, Tone::Busy, "Reading text...", move || {
             match capx_ocr::recognize_rgba(&img) {
                 Ok(res) => {
                     let text = res.full_text.trim().to_string();
                     if text.is_empty() {
-                        return JobDone::Status("No text detected in selection".to_string());
+                        return JobDone::Status(Tone::Bad, "No text detected in selection".to_string());
                     }
                     let chars = text.chars().count();
                     if let Ok(mut cb) = Clipboard::new() {
@@ -605,7 +812,7 @@ impl CapxOverlayApp {
                     }
                     JobDone::Toast(format!("Copied {chars} chars (OCR)"))
                 }
-                Err(e) => JobDone::Status(format!("OCR failed: {e}")),
+                Err(e) => JobDone::Status(Tone::Bad, format!("OCR failed: {e}")),
             }
         });
     }
@@ -624,7 +831,7 @@ impl CapxOverlayApp {
         });
         let cropped = self.frame.crop(sel.to_physical(scale));
         let inv = if scale > 0.0 { 1.0 / scale } else { 1.0 };
-        self.start_job(ctx, "Scanning for sensitive text...", move || {
+        self.start_job(ctx, Tone::Busy, "Scanning for sensitive text...", move || {
             match capx_ocr::recognize_rgba(&cropped) {
                 Ok(res) => JobDone::PiiBoxes(
                     capx_ocr::detect_pii_boxes(&res.words)
@@ -639,27 +846,31 @@ impl CapxOverlayApp {
                         })
                         .collect(),
                 ),
-                Err(e) => JobDone::Status(format!("PII scan failed: {e}")),
+                Err(e) => JobDone::Status(Tone::Bad, format!("PII scan failed: {e}")),
             }
         });
     }
 
     fn pixelate_pii(&mut self, boxes: Vec<Rect>) {
         if boxes.is_empty() {
-            self.status_message = Some("No PII/secrets detected".to_string());
+            self.say(Tone::Good, "No PII/secrets detected");
             return;
         }
         let count = boxes.len();
-        for rect in boxes {
-            self.doc.apply(EditCommand::Add(Annotation::new(
+        let now = Instant::now();
+        for (i, rect) in boxes.into_iter().enumerate() {
+            let mask = Annotation::new(
                 AnnotationKind::Pixelate {
                     rect,
                     block_size: 12,
                 },
                 StrokeStyle::default(),
-            )));
+            );
+            // The masks land one after another, so the eye can count them.
+            self.fx.births.push((mask.id.as_u128(), now, (i as f32 * 0.04).min(0.6)));
+            self.doc.apply(EditCommand::Add(mask));
         }
-        self.status_message = Some(format!("Masked {count} sensitive items"));
+        self.say(Tone::Good, format!("Masked {count} sensitive items"));
     }
 
     fn build_preview_annotation(&self) -> Option<Annotation> {
@@ -717,21 +928,21 @@ enum VecIcon {
 
 fn vec_icon_btn(ui: &mut egui::Ui, icon: VecIcon, active: bool) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(28.0, 26.0), egui::Sense::click());
-    let bg = if active {
-        egui::Color32::from_rgb(37, 99, 235)
-    } else if resp.hovered() {
-        egui::Color32::from_rgb(51, 65, 85)
-    } else {
-        egui::Color32::from_rgb(30, 41, 59)
-    };
-    ui.painter().rect_filled(rect, 6.0, bg);
+    let ctx = ui.ctx();
+    let hover = motion::state_t(ctx, resp.id.with("hover"), resp.hovered());
+    let press = motion::state_t(ctx, resp.id.with("press"), resp.is_pointer_button_down_on());
+    let on = motion::state_t(ctx, resp.id.with("on"), active);
 
-    let fg = if active {
-        egui::Color32::WHITE
-    } else {
-        egui::Color32::from_rgb(226, 232, 240)
-    };
-    draw_vector_icon(ui.painter(), rect.center(), icon, fg);
+    let idle = motion::mix(
+        egui::Color32::from_rgb(30, 41, 59),
+        egui::Color32::from_rgb(51, 65, 85),
+        hover,
+    );
+    let bg = motion::mix(idle, egui::Color32::from_rgb(37, 99, 235), on);
+    ui.painter().rect_filled(rect.shrink(press), 6.0, bg);
+
+    let fg = motion::mix(egui::Color32::from_rgb(226, 232, 240), egui::Color32::WHITE, on.max(hover));
+    draw_vector_icon(ui.painter(), rect.center() + egui::vec2(0.0, press * 0.5), icon, fg);
     resp
 }
 
@@ -869,20 +1080,7 @@ fn draw_vector_icon(painter: &egui::Painter, c: egui::Pos2, icon: VecIcon, fg: e
 }
 
 fn dark_pill_btn(ui: &mut egui::Ui, label: &str, active: bool) -> egui::Response {
-    let btn = egui::Button::new(
-        egui::RichText::new(label).color(if active {
-            egui::Color32::WHITE
-        } else {
-            egui::Color32::from_rgb(226, 232, 240)
-        }),
-    )
-    .fill(if active {
-        egui::Color32::from_rgb(37, 99, 235)
-    } else {
-        egui::Color32::from_rgb(30, 41, 59)
-    })
-    .corner_radius(6.0);
-    ui.add(btn)
+    Btn::new(label).active(active).show(ui)
 }
 
 fn glass_frame() -> egui::Frame {
@@ -926,15 +1124,22 @@ impl CapxOverlayApp {
             }
         }
 
+        let intro = self.fx.intro.tick(ctx, true, motion::SLOW);
+        self.fx
+            .births
+            .retain(|(_, born, delay)| born.elapsed().as_secs_f32() < delay + 0.5);
+
         if let Some(rx) = &self.job_rx {
             match rx.try_recv() {
                 Ok(JobDone::Toast(msg)) => {
                     self.job_rx = None;
-                    return OverlayOutcome::Close { toast: Some(msg) };
+                    return OverlayOutcome::Close {
+                        toast: Some(Toast::ok(msg).lasting(2600)),
+                    };
                 }
-                Ok(JobDone::Status(msg)) => {
+                Ok(JobDone::Status(tone, msg)) => {
                     self.job_rx = None;
-                    self.status_message = Some(msg);
+                    self.say(tone, msg);
                 }
                 Ok(JobDone::PiiBoxes(boxes)) => {
                     self.job_rx = None;
@@ -945,6 +1150,9 @@ impl CapxOverlayApp {
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.job_rx = None;
+                    if self.status.as_ref().is_some_and(|s| s.tone == Tone::Busy) {
+                        self.status = None;
+                    }
                 }
             }
         }
@@ -999,16 +1207,16 @@ impl CapxOverlayApp {
                 i.events.iter().any(|e| matches!(e, egui::Event::Copy))
                     || (i.modifiers.command && i.key_pressed(egui::Key::C))
             });
-            if copy_triggered && self.copy_to_clipboard(scale) {
-                return OverlayOutcome::Close {
-                    toast: Some("Copied to clipboard".to_string()),
-                };
+            if copy_triggered && let Some(close) = self.copy_to_clipboard(scale) {
+                return close;
             }
             if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::S)) {
-                self.save_local(scale);
+                self.save_local(ctx, scale);
             }
-            if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::U)) {
-                self.start_upload_to_myday(ctx, scale);
+            if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::U))
+                && let Some(close) = self.start_upload_to_myday(ctx, scale)
+            {
+                return close;
             }
             if (self.selection.is_none() || self.selecting_anchor.is_some())
                 && ctx.input(|i| !i.modifiers.any() && i.key_pressed(egui::Key::C))
@@ -1021,7 +1229,7 @@ impl CapxOverlayApp {
                     let _ = cb.set_text(hex.clone());
                 }
                 return OverlayOutcome::Close {
-                    toast: Some(format!("Copied HEX {hex}")),
+                    toast: Some(Toast::ok(format!("Copied HEX {hex}"))),
                 };
             }
             if self.selection.is_some()
@@ -1065,14 +1273,18 @@ impl CapxOverlayApp {
                     }
                 }
                 if let Some(rx) = &self.live_sync_rx {
+                    let mut synced = false;
                     while let Ok(fresh_anns) = rx.try_recv() {
                         self.doc.clear();
                         for ann in fresh_anns {
                             self.doc.apply(EditCommand::Add(scale_annotation(&ann, img_to_ui_scale)));
                         }
-                        self.status_message = Some("↻ Synced live edits from Web".to_string());
+                        synced = true;
                     }
                     ctx.request_repaint_after(Duration::from_millis(500));
+                    if synced {
+                        self.say(Tone::Good, "Synced live edits from Web");
+                    }
                 }
                 let painter = ui.painter();
 
@@ -1084,9 +1296,20 @@ impl CapxOverlayApp {
                     egui::Color32::WHITE,
                 );
 
-                // 2. Dim overlay outside selection
+                // 2. Dim overlay outside selection. It settles over the frozen
+                // screen as the overlay opens, and deepens once a selection
+                // gives it something to set off.
+                let has_sel = self.selection.is_some();
+                let dim_t = self.fx.dim.tick(ctx, has_sel, motion::BASE);
+                let dim = egui::Color32::from_black_alpha(
+                    (motion::lerp(110.0, 140.0, dim_t) * intro) as u8,
+                );
+                // Resize handles pop out when the drag is released.
+                self.fx
+                    .handles
+                    .tick(ctx, has_sel && self.selecting_anchor.is_none(), motion::BASE);
+                let handle_r = 3.5 * motion::spring(self.fx.handles.linear()).max(0.0);
                 if let Some(sel) = self.selection {
-                    let dim = egui::Color32::from_black_alpha(140);
                     let r = egui::Rect::from_min_size(
                         egui::pos2(sel.x, sel.y),
                         egui::vec2(sel.width, sel.height),
@@ -1136,10 +1359,13 @@ impl CapxOverlayApp {
                             egui::pos2(r.min.x, r.center().y),
                             egui::pos2(r.max.x, r.center().y),
                         ] {
-                            painter.circle_filled(handle, 3.5, egui::Color32::from_rgb(59, 130, 246));
+                            if handle_r < 0.2 {
+                                break;
+                            }
+                            painter.circle_filled(handle, handle_r, egui::Color32::from_rgb(59, 130, 246));
                             painter.circle_stroke(
                                 handle,
-                                3.5,
+                                handle_r,
                                 egui::Stroke::new(1.0_f32, egui::Color32::WHITE),
                             );
                         }
@@ -1165,33 +1391,41 @@ impl CapxOverlayApp {
                         );
                     }
                 } else {
-                    painter.rect_filled(screen_rect, 0.0, egui::Color32::from_black_alpha(110));
-                    // "Select area" hint pill (+ which screen, when there are several)
+                    painter.rect_filled(screen_rect, 0.0, dim);
+                }
+
+                // "Select area" hint pill (+ which screen, when there are several).
+                // It drops in with the dim and fades out as a selection begins.
+                let hint_t = self.fx.hint.tick(ctx, !has_sel, motion::BASE) * intro;
+                if hint_t > 0.0 {
+                    let mut hint = painter.clone();
+                    hint.set_opacity(hint_t);
+                    let rise = -12.0 * (1.0 - intro);
                     let hint_w = if self.screen_badge.is_some() { 300.0 } else { 250.0 };
                     let hint_h = if self.screen_badge.is_some() { 48.0 } else { 32.0 };
-                    let hint_pos = egui::pos2(screen_rect.center().x - hint_w * 0.5, 28.0);
+                    let hint_pos = egui::pos2(screen_rect.center().x - hint_w * 0.5, 28.0 + rise);
                     let hint_rect = egui::Rect::from_min_size(hint_pos, egui::vec2(hint_w, hint_h));
-                    painter.rect_filled(
+                    hint.rect_filled(
                         hint_rect,
                         16.0,
                         egui::Color32::from_rgba_unmultiplied(15, 23, 42, 235),
                     );
-                    painter.rect_stroke(
+                    hint.rect_stroke(
                         hint_rect,
                         16.0,
                         egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(51, 65, 85)),
                         egui::StrokeKind::Inside,
                     );
-                    painter.text(
-                        egui::pos2(screen_rect.center().x, 44.0),
+                    hint.text(
+                        egui::pos2(screen_rect.center().x, 44.0 + rise),
                         egui::Align2::CENTER_CENTER,
                         "Select area  •  Drag to capture",
                         egui::FontId::proportional(13.0),
                         egui::Color32::WHITE,
                     );
                     if let Some(badge) = &self.screen_badge {
-                        painter.text(
-                            egui::pos2(screen_rect.center().x, 62.0),
+                        hint.text(
+                            egui::pos2(screen_rect.center().x, 62.0 + rise),
                             egui::Align2::CENTER_CENTER,
                             format!("{badge}  •  Tab: next screen"),
                             egui::FontId::proportional(11.0),
@@ -1202,7 +1436,15 @@ impl CapxOverlayApp {
 
                 // 3. Draw committed vector annotations
                 for (idx, ann) in self.doc.items().iter().enumerate() {
-                    draw_egui_annotation(painter, ann, self.selected_annotation_idx == Some(idx));
+                    let selected = self.selected_annotation_idx == Some(idx);
+                    match self.fx.pop_in(ctx, ann) {
+                        Some(t) => {
+                            let mut fading = painter.clone();
+                            fading.set_opacity(motion::ease_out(t));
+                            draw_egui_annotation(&fading, &popped(ann, t), selected);
+                        }
+                        None => draw_egui_annotation(painter, ann, selected),
+                    }
                 }
 
                 // 3b. Draw live in-progress annotation following the mouse cursor!
@@ -1214,6 +1456,11 @@ impl CapxOverlayApp {
                 let response = ui.interact(screen_rect, ui.id(), egui::Sense::click_and_drag());
                 if let Some(pos) = response.interact_pointer_pos() {
                     let p = Point::new(pos.x, pos.y);
+                    // A drag is only recognised once the pointer has travelled a few
+                    // pixels, so what was grabbed is judged by where the button went down.
+                    let origin = ctx
+                        .input(|i| i.pointer.press_origin())
+                        .map_or(p, |o| Point::new(o.x, o.y));
                     if self.selection.is_none() || self.selecting_anchor.is_some() {
                         if response.drag_started() {
                             self.selecting_anchor = Some(p);
@@ -1228,11 +1475,11 @@ impl CapxOverlayApp {
                     } else if !self.is_remote_editor
                         && (self.resizing_selection_handle.is_some()
                             || (response.drag_started()
-                                && self.selection.and_then(|s| hit_selection_handle(s, p)).is_some()))
+                                && self.selection.and_then(|s| hit_selection_handle(s, origin)).is_some()))
                     {
                         if response.drag_started() {
                             self.resizing_selection_handle =
-                                self.selection.and_then(|s| hit_selection_handle(s, p));
+                                self.selection.and_then(|s| hit_selection_handle(s, origin));
                         } else if response.dragged()
                             && let (Some(handle), Some(sel)) =
                                 (self.resizing_selection_handle, self.selection)
@@ -1241,9 +1488,35 @@ impl CapxOverlayApp {
                         } else if response.drag_stopped() {
                             self.resizing_selection_handle = None;
                         }
-                    } else {
-                        self.handle_annotation_pointer(&response, p);
+                    } else if let Some(sel) = self.selection {
+                        // Annotations live inside the selection: a gesture must begin
+                        // there, and the pointer is held to its bounds while it lasts.
+                        let begins = response.drag_started()
+                            || response.clicked()
+                            || response.secondary_clicked()
+                            || response.double_clicked();
+                        if !begins || sel.contains(origin) {
+                            let clamp = |q: Point| {
+                                Point::new(
+                                    q.x.clamp(sel.x, sel.right()),
+                                    q.y.clamp(sel.y, sel.bottom()),
+                                )
+                            };
+                            self.handle_annotation_pointer(&response, clamp(p));
+                        }
                     }
+                }
+
+                // 4b. Resize cursor over (or while dragging) a selection handle
+                if !self.is_remote_editor
+                    && self.selecting_anchor.is_none()
+                    && let Some(sel) = self.selection
+                    && let Some(handle) = self.resizing_selection_handle.or_else(|| {
+                        let hover = response.hover_pos()?;
+                        hit_selection_handle(sel, Point::new(hover.x, hover.y))
+                    })
+                {
+                    ctx.set_cursor_icon(handle.cursor());
                 }
 
                 // 5. 11x11 Pixel Loupe Magnifier + HEX color HUD near cursor (when selecting)
@@ -1279,29 +1552,29 @@ impl CapxOverlayApp {
                             egui::StrokeKind::Inside,
                         );
 
-                        // 11x11 zoomed pixel grid
+                        // 11x11 zoomed pixel grid: one quad sampling the screenshot
+                        // texture, whose NEAREST filter keeps every pixel a crisp cell.
                         let grid_origin = egui::pos2(base_x + (hud_w - loupe_size) * 0.5, base_y + 6.0);
                         let cell = 8.0_f32;
-                        for dy in -5..=5 {
-                            for dx in -5..=5 {
-                                let sx = (px + dx).max(0) as u32;
-                                let sy = (py + dy).max(0) as u32;
-                                if let Some(sc) = self.frame.sample_pixel(sx, sy) {
-                                    let cell_rect = egui::Rect::from_min_size(
-                                        egui::pos2(
-                                            grid_origin.x + (dx + 5) as f32 * cell,
-                                            grid_origin.y + (dy + 5) as f32 * cell,
-                                        ),
-                                        egui::vec2(cell, cell),
-                                    );
-                                    painter.rect_filled(
-                                        cell_rect,
-                                        0.0,
-                                        egui::Color32::from_rgb(sc.r, sc.g, sc.b),
-                                    );
-                                }
-                            }
-                        }
+                        let img_w = self.frame.image.width() as i32;
+                        let img_h = self.frame.image.height() as i32;
+                        let (x0, y0) = ((px - 5).max(0), (py - 5).max(0));
+                        let (x1, y1) = ((px + 6).min(img_w), (py + 6).min(img_h));
+                        let cell_corner = |x: i32, y: i32| {
+                            egui::pos2(
+                                grid_origin.x + (x - (px - 5)) as f32 * cell,
+                                grid_origin.y + (y - (py - 5)) as f32 * cell,
+                            )
+                        };
+                        painter.image(
+                            tex_id,
+                            egui::Rect::from_min_max(cell_corner(x0, y0), cell_corner(x1, y1)),
+                            egui::Rect::from_min_max(
+                                egui::pos2(x0 as f32 / img_w as f32, y0 as f32 / img_h as f32),
+                                egui::pos2(x1 as f32 / img_w as f32, y1 as f32 / img_h as f32),
+                            ),
+                            egui::Color32::WHITE,
+                        );
                         // Center pixel crosshair
                         let center_cell = egui::Rect::from_min_size(
                             egui::pos2(grid_origin.x + 5.0 * cell, grid_origin.y + 5.0 * cell),
@@ -1336,18 +1609,59 @@ impl CapxOverlayApp {
             });
 
         // Status toast at top-center
-        if let Some(msg) = &self.status_message {
-            egui::Window::new("CapX Toast")
-                .title_bar(false)
-                .resizable(false)
-                .frame(glass_frame())
-                .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 18.0))
+        let now = Instant::now();
+        let status_open = self
+            .status
+            .as_ref()
+            .is_some_and(|s| s.until.is_none_or(|until| now < until));
+        let status_t = self.fx.status.tick(ctx, status_open, motion::BASE);
+        if !status_open && !self.fx.status.visible() {
+            self.status = None;
+        }
+        if let Some(status) = &self.status {
+            if status_open && let Some(until) = status.until {
+                ctx.request_repaint_after(until - now);
+            }
+            motion::popover("CapX Toast", glass_frame(), status_t, false)
+                .anchor(
+                    egui::Align2::CENTER_TOP,
+                    egui::vec2(0.0, 18.0 - 10.0 * (1.0 - status_t)),
+                )
                 .show(ctx, |ui| {
-                    ui.label(egui::RichText::new(msg).color(egui::Color32::from_rgb(134, 239, 172)));
+                    ui.set_opacity(status_t);
+                    ui.horizontal(|ui| {
+                        let (icon, _) =
+                            ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
+                        let drawn = motion::progress_since(ctx, status.since, 0.0, 0.28)
+                            .map_or(1.0, motion::ease_out);
+                        let color = match status.tone {
+                            Tone::Good => egui::Color32::from_rgb(134, 239, 172),
+                            Tone::Busy => egui::Color32::from_rgb(199, 210, 254),
+                            Tone::Bad => egui::Color32::from_rgb(252, 165, 165),
+                        };
+                        match status.tone {
+                            Tone::Good => motion::check(ui.painter(), icon.center(), color, drawn),
+                            Tone::Bad => motion::cross(ui.painter(), icon.center(), color, drawn),
+                            Tone::Busy => motion::spinner(
+                                ui.painter(),
+                                icon.center(),
+                                5.5,
+                                color,
+                                motion::loop_clock(ctx),
+                            ),
+                        }
+                        ui.label(egui::RichText::new(&status.text).color(color));
+                    });
                 });
         }
 
         // 6. Compact Lightshot-style L-shaped Vector Toolbars (zero tofu boxes!)
+        // Both bars glide out from the selection when the drag is released.
+        let tools_t = self.fx.tools.tick(
+            ctx,
+            self.selection.is_some() && self.selecting_anchor.is_none(),
+            motion::BASE,
+        );
         if let Some(sel) = self.selection
             && self.selecting_anchor.is_none()
         {
@@ -1357,6 +1671,7 @@ impl CapxOverlayApp {
                 .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(51, 65, 85)))
                 .corner_radius(8.0)
                 .inner_margin(egui::Margin::same(4));
+            let tools_slide = 10.0 * (1.0 - tools_t);
 
             // 6a. Slim Vertical Right Bar (bottom-aligned to sel.bottom(), ~38px wide!)
             let v_w = 38.0_f32;
@@ -1370,12 +1685,10 @@ impl CapxOverlayApp {
             };
             let v_y = (sel.bottom() - v_h).clamp(6.0, (screen_size.y - v_h - 48.0).max(6.0));
 
-            egui::Window::new("CapX Tools")
-                .title_bar(false)
-                .resizable(false)
-                .frame(compact_frame)
-                .fixed_pos(egui::pos2(v_x, v_y))
+            motion::popover("CapX Tools", compact_frame, tools_t, true)
+                .fixed_pos(egui::pos2(v_x - tools_slide, v_y))
                 .show(ctx, |ui| {
+                    ui.set_opacity(tools_t);
                     ui.set_width(28.0);
                     ui.style_mut().spacing.item_spacing = egui::vec2(2.0, 3.0);
                     ui.vertical(|ui| {
@@ -1415,7 +1728,12 @@ impl CapxOverlayApp {
                             egui::vec2(28.0, 26.0),
                             egui::Sense::click(),
                         );
-                        let swatch = c_rect.shrink(4.0);
+                        let swatch_press = motion::state_t(
+                            ui.ctx(),
+                            c_resp.id.with("press"),
+                            c_resp.is_pointer_button_down_on(),
+                        );
+                        let swatch = c_rect.shrink(4.0 + swatch_press);
                         ui.painter().rect_filled(
                             swatch,
                             4.0,
@@ -1464,12 +1782,10 @@ impl CapxOverlayApp {
                 (sel.bottom() - h_h - 8.0).clamp(6.0, screen_size.y - h_h - 8.0)
             };
 
-            egui::Window::new("CapX Actions")
-                .title_bar(false)
-                .resizable(false)
-                .frame(compact_frame)
-                .fixed_pos(egui::pos2(h_x, h_y))
+            motion::popover("CapX Actions", compact_frame, tools_t, true)
+                .fixed_pos(egui::pos2(h_x, h_y - tools_slide))
                 .show(ctx, |ui| {
+                    ui.set_opacity(tools_t);
                     ui.style_mut().spacing.item_spacing = egui::vec2(4.0, 2.0);
                     ui.horizontal(|ui| {
                         if self.selected_annotation_idx.is_some()
@@ -1516,11 +1832,9 @@ impl CapxOverlayApp {
                         if vec_icon_btn(ui, VecIcon::Copy, false)
                             .on_hover_text("Copy to clipboard (Ctrl+C) · Save (Ctrl+S)")
                             .clicked()
-                            && self.copy_to_clipboard(scale)
+                            && let Some(close) = self.copy_to_clipboard(scale)
                         {
-                            outcome = OverlayOutcome::Close {
-                                toast: Some("Copied to clipboard".to_string()),
-                            };
+                            outcome = close;
                         }
                         if dark_pill_btn(ui, "OCR", false)
                             .on_hover_text("Extract & copy text offline (O)")
@@ -1547,22 +1861,17 @@ impl CapxOverlayApp {
                         {
                             outcome = self.start_record_outcome(sel, scale);
                         }
-                        let upload_label = if self.job_rx.is_some() { "..." } else { "Upload" };
-                        let upload_btn = egui::Button::new(
-                            egui::RichText::new(upload_label)
-                                .size(12.5)
-                                .strong()
-                                .color(egui::Color32::WHITE),
-                        )
-                        .min_size(egui::vec2(58.0, 26.0))
-                        .fill(egui::Color32::from_rgb(16, 185, 129))
-                        .corner_radius(6.0);
-                        if ui
-                            .add_enabled(self.job_rx.is_none(), upload_btn)
+                        if Btn::new("Upload")
+                            .fg(egui::Color32::WHITE)
+                            .min_size(egui::vec2(58.0, 26.0))
+                            .fill(egui::Color32::from_rgb(16, 185, 129))
+                            .busy(self.job_rx.is_some())
+                            .show(ui)
                             .on_hover_text("Upload to myday.io.vn (Ctrl+U)")
                             .clicked()
+                            && let Some(close) = self.start_upload_to_myday(ctx, scale)
                         {
-                            self.start_upload_to_myday(ctx, scale);
+                            outcome = close;
                         }
                         if vec_icon_btn(ui, VecIcon::Close, false)
                             .on_hover_text("Close (Esc)")
@@ -1574,14 +1883,13 @@ impl CapxOverlayApp {
                 });
         }
 
-        if self.show_style_popup {
+        let style_t = self.fx.style.tick(ctx, self.show_style_popup, motion::FAST);
+        if self.fx.style.visible() {
             let sp_pos = self.style_popup_pos.unwrap_or(egui::pos2(100.0, 100.0));
-            egui::Window::new("CapX Style")
-                .title_bar(false)
-                .resizable(false)
-                .frame(glass_frame())
-                .fixed_pos(sp_pos)
+            motion::popover("CapX Style", glass_frame(), style_t, self.show_style_popup)
+                .fixed_pos(sp_pos + egui::vec2(8.0 * (1.0 - style_t), 0.0))
                 .show(ctx, |ui| {
+                    ui.set_opacity(style_t);
                     ui.horizontal(|ui| {
                         for col in [
                             Color::RED,
@@ -1596,21 +1904,24 @@ impl CapxOverlayApp {
                                 egui::vec2(18.0, 18.0),
                                 egui::Sense::click(),
                             );
+                            // The current colour sits larger; the others swell under the pointer.
+                            let cur = motion::state_t(ctx, resp.id.with("cur"), is_cur);
+                            let grow = cur.max(0.6 * motion::state_t(ctx, resp.id.with("hover"), resp.hovered()));
                             ui.painter().circle_filled(
                                 rect.center(),
-                                if is_cur { 7.5 } else { 6.0 },
+                                motion::lerp(6.0, 7.5, grow),
                                 egui::Color32::from_rgb(col.r, col.g, col.b),
                             );
                             ui.painter().circle_stroke(
                                 rect.center(),
-                                if is_cur { 8.5 } else { 6.5 },
+                                motion::lerp(6.5, 8.5, grow),
                                 egui::Stroke::new(
-                                    if is_cur { 1.8_f32 } else { 1.0_f32 },
-                                    if is_cur {
-                                        egui::Color32::WHITE
-                                    } else {
-                                        egui::Color32::from_rgb(100, 116, 139)
-                                    },
+                                    motion::lerp(1.0, 1.8, cur),
+                                    motion::mix(
+                                        egui::Color32::from_rgb(100, 116, 139),
+                                        egui::Color32::WHITE,
+                                        cur,
+                                    ),
                                 ),
                             );
                             if resp.clicked() {
@@ -1632,15 +1943,18 @@ impl CapxOverlayApp {
                 });
         }
 
-        if self.show_project_popup {
+        let project_t = self.fx.project.tick(ctx, self.show_project_popup, motion::BASE);
+        if self.fx.project.visible() {
             let pop_pos = self.project_popup_pos.unwrap_or(egui::pos2(24.0, 24.0));
-            egui::Window::new("Select or Create Project")
-                .title_bar(false)
-                .collapsible(false)
-                .resizable(false)
-                .frame(glass_frame())
-                .fixed_pos(pop_pos)
+            motion::popover(
+                "Select or Create Project",
+                glass_frame(),
+                project_t,
+                self.show_project_popup,
+            )
+                .fixed_pos(pop_pos + egui::vec2(0.0, 10.0 * (1.0 - project_t)))
                 .show(ctx, |ui| {
+                    ui.set_opacity(project_t);
                     ui.set_width(256.0);
                     ui.visuals_mut().extreme_bg_color = egui::Color32::from_rgb(30, 41, 59);
                     ui.visuals_mut().widgets.inactive.bg_stroke =
@@ -1700,13 +2014,20 @@ impl CapxOverlayApp {
                                 egui::vec2(248.0, 30.0),
                                 egui::Sense::click(),
                             );
-                            let bg = if is_active {
-                                egui::Color32::from_rgb(37, 99, 235)
-                            } else if row_resp.hovered() {
-                                egui::Color32::from_rgb(51, 65, 85)
-                            } else {
-                                egui::Color32::from_rgb(30, 41, 59)
-                            };
+                            // Keyed by project, so the highlight glides from
+                            // the old choice to the new one.
+                            let row_id = egui::Id::new(("capx_project_row", &slug));
+                            let active_t = motion::state_t(ctx, row_id.with("active"), is_active);
+                            let hover_t = motion::state_t(ctx, row_id.with("hover"), row_resp.hovered());
+                            let bg = motion::mix(
+                                motion::mix(
+                                    egui::Color32::from_rgb(30, 41, 59),
+                                    egui::Color32::from_rgb(51, 65, 85),
+                                    hover_t,
+                                ),
+                                egui::Color32::from_rgb(37, 99, 235),
+                                active_t,
+                            );
                             ui.painter().rect_filled(row_rect, 7.0, bg);
 
                             // Crisp active dot indicator (no Unicode tofu box!)
@@ -1785,16 +2106,11 @@ impl CapxOverlayApp {
                             .text_color(egui::Color32::WHITE);
                         let resp = ui.add(edit);
                         let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                        let create_btn = egui::Button::new(
-                            egui::RichText::new("+ Create")
-                                .size(12.5)
-                                .strong()
-                                .color(egui::Color32::WHITE),
-                        )
-                        .min_size(egui::vec2(68.0, 28.0))
-                        .fill(egui::Color32::from_rgb(16, 185, 129))
-                        .corner_radius(6.0);
-                        if (ui.add(create_btn).clicked() || enter)
+                        let create_btn = Btn::new("+ Create")
+                            .fg(egui::Color32::WHITE)
+                            .min_size(egui::vec2(68.0, 28.0))
+                            .fill(egui::Color32::from_rgb(16, 185, 129));
+                        if (create_btn.show(ui).clicked() || enter)
                             && !self.new_project_name.trim().is_empty()
                         {
                             let name = self.new_project_name.trim().to_string();
@@ -1807,14 +2123,15 @@ impl CapxOverlayApp {
                 });
         }
 
-        if self.show_token_popup {
-            egui::Window::new("CapX Server & Token")
-                .title_bar(false)
-                .collapsible(false)
-                .resizable(false)
-                .frame(glass_frame())
-                .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+        let token_t = self.fx.token.tick(ctx, self.show_token_popup, motion::BASE);
+        if self.fx.token.visible() {
+            motion::popover("CapX Server & Token", glass_frame(), token_t, self.show_token_popup)
+                .anchor(
+                    egui::Align2::CENTER_CENTER,
+                    egui::vec2(0.0, 12.0 * (1.0 - token_t)),
+                )
                 .show(ctx, |ui| {
+                    ui.set_opacity(token_t);
                     ui.set_width(320.0);
                     ui.visuals_mut().extreme_bg_color = egui::Color32::from_rgb(30, 41, 59);
                     ui.horizontal(|ui| {
@@ -1856,19 +2173,15 @@ impl CapxOverlayApp {
                     );
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
-                        let save_btn = egui::Button::new(
-                            egui::RichText::new("Save Token")
-                                .strong()
-                                .color(egui::Color32::WHITE),
-                        )
-                        .fill(egui::Color32::from_rgb(16, 185, 129))
-                        .corner_radius(6.0);
-                        if ui.add(save_btn).clicked() && !self.token_input.trim().is_empty() {
+                        let save_btn = Btn::new("Save Token")
+                            .fg(egui::Color32::WHITE)
+                            .fill(egui::Color32::from_rgb(16, 185, 129));
+                        if save_btn.show(ui).clicked() && !self.token_input.trim().is_empty() {
                             self.config.server_url = self.server_input.trim().to_string();
                             self.config.api_token = Some(self.token_input.trim().to_string());
                             let _ = self.config.save(&AppConfig::default_config_path());
                             self.show_token_popup = false;
-                            self.status_message = Some("Saved API token".to_string());
+                            self.say(Tone::Good, "Saved API token");
                         }
                         if dark_pill_btn(ui, "Cancel", false).clicked() {
                             self.show_token_popup = false;
@@ -1877,13 +2190,15 @@ impl CapxOverlayApp {
                 });
         }
 
+        let text_t = self.fx.text.tick(ctx, self.pending_text_pos.is_some(), motion::FAST);
+        if self.pending_text_pos.is_none() {
+            self.fx.text.snap(false);
+        }
         if let Some(pos) = self.pending_text_pos {
-            egui::Window::new("Add Text")
-                .title_bar(false)
-                .resizable(false)
-                .frame(glass_frame())
-                .fixed_pos(egui::pos2(pos.x, pos.y))
+            motion::popover("Add Text", glass_frame(), text_t, true)
+                .fixed_pos(egui::pos2(pos.x, pos.y + 6.0 * (1.0 - text_t)))
                 .show(ctx, |ui| {
+                    ui.set_opacity(text_t);
                     ui.visuals_mut().extreme_bg_color = egui::Color32::from_rgb(30, 41, 59);
                     ui.horizontal(|ui| {
                         let edit = egui::TextEdit::singleline(&mut self.pending_text_buf)
@@ -1913,7 +2228,7 @@ impl CapxOverlayApp {
                                 } else {
                                     42.0
                                 };
-                                self.doc.apply(EditCommand::Add(Annotation::new(
+                                let label = Annotation::new(
                                     AnnotationKind::Text {
                                         position: pos,
                                         content,
@@ -1923,7 +2238,9 @@ impl CapxOverlayApp {
                                         color: self.active_color,
                                         width: self.stroke_width,
                                     },
-                                )));
+                                );
+                                self.fx.births.push((label.id.as_u128(), Instant::now(), 0.0));
+                                self.doc.apply(EditCommand::Add(label));
                             }
                             self.pending_text_pos = None;
                         }
@@ -2013,42 +2330,38 @@ impl CapxOverlayApp {
                     (self.selected_annotation_idx, self.resizing_ann_handle)
                     && let Some(ann) = self.doc.items().get(idx).cloned()
                 {
-                    let updated = apply_ann_handle_drag(ann, handle, p);
-                    self.doc.apply(EditCommand::Update {
-                        before: self.doc.items()[idx].clone(),
-                        after: updated,
-                    });
+                    self.doc.set_live(apply_ann_handle_drag(ann, handle, p));
                 } else if let (Some(idx), Some(last)) =
                     (self.selected_annotation_idx, self.drag_last_pos)
-                    && let Some(item) = self.doc.items().get(idx)
+                    && let Some(mut moved) = self.doc.items().get(idx).cloned()
                 {
-                    let dx = p.x - last.x;
-                    let dy = p.y - last.y;
-                    self.doc.apply(EditCommand::Move {
-                        id: item.id,
-                        dx,
-                        dy,
-                    });
+                    moved.translate(p.x - last.x, p.y - last.y);
+                    self.doc.set_live(moved);
                     self.drag_last_pos = Some(p);
                 }
             } else if response.drag_stopped() {
                 self.drag_last_pos = None;
                 self.resizing_ann_handle = None;
-                self.ann_before_edit = None;
+                // The whole drag becomes one undo step.
+                if let Some(before) = self.ann_before_edit.take() {
+                    self.doc.commit_edit(before);
+                }
             }
             return;
         }
 
         if self.active_tool == Tool::StepCounter && response.clicked() {
             let num = self.doc.next_step_number();
-            self.doc.apply(EditCommand::Add(Annotation::new(
+            let step = Annotation::new(
                 AnnotationKind::StepCounter {
                     center: p,
                     number: num,
                     radius: 14.0,
                 },
                 style,
-            )));
+            );
+            self.fx.births.push((step.id.as_u128(), Instant::now(), 0.0));
+            self.doc.apply(EditCommand::Add(step));
             return;
         }
 
@@ -2064,7 +2377,7 @@ impl CapxOverlayApp {
             if self.active_tool == Tool::Freehand {
                 self.freehand_points = vec![p];
             }
-        } else if response.dragged() {
+        } else if response.dragged() && self.drawing_start.is_some() {
             self.drawing_current = Some(p);
             if self.active_tool == Tool::Freehand {
                 self.freehand_points.push(p);

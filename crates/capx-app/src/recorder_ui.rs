@@ -1,4 +1,3 @@
-use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use arboard::Clipboard;
@@ -8,7 +7,9 @@ use capx_render::video::{apply_click_ripples, encode_gif, encode_mp4};
 use capx_sync::{AppConfig, MyDayClient, save_local_capture, update_capture_urls};
 use eframe::egui;
 
+use crate::motion::{self, Btn, Fade};
 use crate::placement::{NativeRect, Placement, align_viewport};
+use crate::toast::Toast;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VideoFormat {
@@ -27,6 +28,14 @@ pub struct ActiveRecording {
     pub project_name: String,
     pub remote_project_id: Option<String>,
     pub expires_in_hours: Option<u32>,
+    pub motion: RecordingMotion,
+}
+
+/// Animation state of the recording pill and border.
+#[derive(Default)]
+pub struct RecordingMotion {
+    intro: Fade,
+    paused: Fade,
 }
 
 pub enum RecordingControlAction {
@@ -38,7 +47,9 @@ pub enum RecordingControlAction {
 impl ActiveRecording {
     pub fn show(&mut self, ctx: &egui::Context) -> RecordingControlAction {
         let mut action = RecordingControlAction::Continue;
-        ctx.request_repaint_after(Duration::from_millis(120));
+        // Fast enough for the dot to breathe, slow enough to stay out of the
+        // recorder's way.
+        ctx.request_repaint_after(Duration::from_millis(66));
 
         let k = self.monitor.native_per_point();
         let mon = self.monitor.native_rect();
@@ -65,21 +76,23 @@ impl ActiveRecording {
             .with_always_on_top();
 
         let paused = self.recorder.is_paused();
+        let intro = self.motion.intro.tick(ctx, true, motion::SLOW);
+        let paused_t = self.motion.paused.tick(ctx, paused, motion::BASE);
+        let red = egui::Color32::from_rgb(239, 68, 68);
+        let amber = egui::Color32::from_rgb(250, 204, 21);
+        let state_col = motion::mix(red, amber, paused_t);
         ctx.show_viewport_immediate(border_id, border_builder, |ui_ctx, _class| {
             align_viewport(ui_ctx, border_target, true);
             egui::CentralPanel::default()
                 .frame(egui::Frame::NONE)
                 .show(ui_ctx, |ui| {
-                    let r = ui.max_rect();
-                    let col = if paused {
-                        egui::Color32::from_rgb(250, 204, 21)
-                    } else {
-                        egui::Color32::from_rgb(239, 68, 68)
-                    };
+                    ui.set_opacity(intro);
+                    // The border closes in on the region as recording starts.
+                    let r = ui.max_rect().shrink(1.0).expand(4.0 * (1.0 - intro));
                     ui.painter().rect_stroke(
-                        r.shrink(1.0),
+                        r,
                         2.0,
-                        egui::Stroke::new(2.0_f32, col),
+                        egui::Stroke::new(2.0_f32, state_col),
                         egui::StrokeKind::Inside,
                     );
                 });
@@ -133,9 +146,11 @@ impl ActiveRecording {
                             egui::Color32::from_rgb(51, 65, 85),
                         ))
                         .corner_radius(19.0)
-                        .inner_margin(egui::Margin::symmetric(12, 6)),
+                        .inner_margin(egui::Margin::symmetric(12, 6))
+                        .multiply_with_opacity(intro),
                 )
                 .show(ui_ctx, |ui| {
+                    ui.set_opacity(intro);
                     ui.horizontal_centered(|ui| {
                         let (dot_rect, drag_resp) = ui.allocate_exact_size(
                             egui::vec2(12.0, 12.0),
@@ -144,14 +159,21 @@ impl ActiveRecording {
                         if drag_resp.drag_started() {
                             ui_ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
                         }
-                        let dot_col = if paused {
-                            egui::Color32::from_rgb(250, 204, 21)
-                        } else if (self.recorder.elapsed_ms() / 500).is_multiple_of(2) {
-                            egui::Color32::from_rgb(239, 68, 68)
-                        } else {
-                            egui::Color32::from_rgb(153, 27, 27)
-                        };
-                        ui.painter().circle_filled(dot_rect.center(), 4.5, dot_col);
+                        // Breathes once a second while recording, holds
+                        // steady amber while paused.
+                        let phase = self.recorder.elapsed_ms() as f32 / 1000.0 * std::f32::consts::TAU;
+                        let breath = (0.5 + 0.5 * phase.cos()) * (1.0 - paused_t);
+                        let dot = dot_rect.center();
+                        ui.painter().circle_filled(
+                            dot,
+                            4.5 + 3.5 * (1.0 - breath) * (1.0 - paused_t),
+                            state_col.gamma_multiply(0.28 * breath),
+                        );
+                        ui.painter().circle_filled(
+                            dot,
+                            4.5,
+                            motion::mix(egui::Color32::from_rgb(153, 27, 27), state_col, breath.max(paused_t)),
+                        );
 
                         ui.label(
                             egui::RichText::new(&timer_txt)
@@ -163,32 +185,35 @@ impl ActiveRecording {
 
                         ui.add_space(6.0);
                         let pause_lbl = if paused { "Resume" } else { "Pause" };
-                        let pause_btn = egui::Button::new(
-                            egui::RichText::new(pause_lbl).size(11.5).color(egui::Color32::WHITE),
-                        )
-                        .fill(egui::Color32::from_rgb(30, 41, 59))
-                        .corner_radius(6.0);
-                        if ui.add(pause_btn).clicked() {
+                        // A fixed width keeps Stop from jumping when the label swaps.
+                        if Btn::new(pause_lbl)
+                            .size(11.5)
+                            .fg(egui::Color32::WHITE)
+                            .min_size(egui::vec2(54.0, 0.0))
+                            .show(ui)
+                            .clicked()
+                        {
                             do_toggle_pause = true;
                         }
 
-                        let stop_btn = egui::Button::new(
-                            egui::RichText::new("Stop")
-                                .strong()
-                                .size(11.5)
-                                .color(egui::Color32::WHITE),
-                        )
-                        .fill(egui::Color32::from_rgb(220, 38, 38))
-                        .corner_radius(6.0);
-                        if ui.add(stop_btn).clicked() {
+                        if Btn::new("Stop")
+                            .size(11.5)
+                            .fg(egui::Color32::WHITE)
+                            .fill(egui::Color32::from_rgb(220, 38, 38))
+                            .show(ui)
+                            .clicked()
+                        {
                             do_stop = true;
                         }
 
-                        let cancel_btn = egui::Button::new(
-                            egui::RichText::new("X").size(11.0).color(egui::Color32::from_rgb(148, 163, 184)),
-                        )
-                        .fill(egui::Color32::TRANSPARENT);
-                        if ui.add(cancel_btn).on_hover_text("Discard recording").clicked() {
+                        if Btn::new("X")
+                            .size(11.0)
+                            .fg(egui::Color32::from_rgb(148, 163, 184))
+                            .fill(egui::Color32::TRANSPARENT)
+                            .show(ui)
+                            .on_hover_text("Discard recording")
+                            .clicked()
+                        {
                             do_cancel = true;
                         }
                     });
@@ -214,13 +239,14 @@ impl ActiveRecording {
 
 pub enum PreviewOutcome {
     Continue,
-    Close { toast: Option<String> },
+    Close,
+    /// Close now and export in the background.
+    Export { upload: bool },
 }
 
-enum ExportJobMsg {
-    Done { toast: String, close: bool },
-    Error(String),
-}
+/// What a background export ends with: the toast to show, or the preview to
+/// reopen alongside the reason it failed.
+pub type ExportResult = Result<Toast, (Box<RecordingPreviewState>, String)>;
 
 pub struct RecordingPreviewState {
     pub session: RecordedSession,
@@ -233,13 +259,20 @@ pub struct RecordingPreviewState {
     pub play_idx: usize,
     pub last_frame_at: Instant,
     pub texture: Option<egui::TextureHandle>,
+    /// The shown frame changed and `texture` must be refilled.
+    frame_dirty: bool,
     pub status_msg: Option<String>,
-    pub busy: bool,
-    pub job_rx: Option<mpsc::Receiver<ExportJobMsg>>,
+    intro: Fade,
     pub project_slug: String,
     pub project_name: String,
     pub remote_project_id: Option<String>,
     pub expires_in_hours: Option<u32>,
+}
+
+impl std::fmt::Debug for RecordingPreviewState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RecordingPreviewState").finish_non_exhaustive()
+    }
 }
 
 impl RecordingPreviewState {
@@ -263,9 +296,9 @@ impl RecordingPreviewState {
             play_idx: 0,
             last_frame_at: Instant::now(),
             texture: None,
+            frame_dirty: true,
             status_msg: None,
-            busy: false,
-            job_rx: None,
+            intro: Fade::default(),
             project_slug,
             project_name,
             remote_project_id,
@@ -273,145 +306,89 @@ impl RecordingPreviewState {
         }
     }
 
-    fn start_export(&mut self, upload: bool) {
-        if self.busy {
-            return;
-        }
-        self.busy = true;
-        self.status_msg = Some(if upload {
-            "Encoding & uploading...".to_string()
+    /// Hands the recording to a background export. The preview closes at
+    /// once; should the export fail, the job gives the preview back so no
+    /// recording is ever lost to a failed encode or upload.
+    pub fn into_export_job(
+        mut self,
+        upload: bool,
+    ) -> (Toast, impl FnOnce() -> ExportResult + Send + 'static) {
+        self.texture = None;
+        self.frame_dirty = true;
+        self.intro = Fade::default();
+        let ext = match self.format {
+            VideoFormat::Gif => "GIF",
+            VideoFormat::Mp4 => "MP4",
+        };
+        let busy = Toast::busy(if upload {
+            format!("Encoding & uploading {ext}...")
         } else {
-            "Encoding file...".to_string()
+            format!("Encoding {ext}...")
         });
+        (busy, move || match self.export(upload) {
+            Ok(toast) => Ok(toast),
+            Err(e) => {
+                self.status_msg = Some(e.clone());
+                Err((Box::new(self), e))
+            }
+        })
+    }
 
-        let (tx, rx) = mpsc::channel();
-        self.job_rx = Some(rx);
-
-        let session = self.session.clone();
+    fn export(&self, upload: bool) -> Result<Toast, String> {
+        let session = &self.session;
         let trim_start_ms = (self.trim_start_s * 1000.0).round() as u64;
         let trim_end_ms = (self.trim_end_s * 1000.0).round() as u64;
-        let speed = self.speed;
-        let show_ripples = self.show_ripples;
-        let format = self.format;
-        let slug = self.project_slug.clone();
-        let expires_in_hours = self.expires_in_hours;
+        let (speed, show_ripples) = (self.speed, self.show_ripples);
+        let bytes = match self.format {
+            VideoFormat::Gif => encode_gif(session, trim_start_ms, trim_end_ms, speed, show_ripples),
+            VideoFormat::Mp4 => encode_mp4(session, trim_start_ms, trim_end_ms, speed, show_ripples),
+        }
+        .map_err(|e| format!("Encoding failed: {e}"))?;
+        let (ext, mime) = match self.format {
+            VideoFormat::Gif => ("gif", "image/gif"),
+            VideoFormat::Mp4 => ("mp4", "video/mp4"),
+        };
 
-        std::thread::spawn(move || {
-            let encoded = match format {
-                VideoFormat::Gif => {
-                    encode_gif(&session, trim_start_ms, trim_end_ms, speed, show_ripples)
-                }
-                VideoFormat::Mp4 => {
-                    encode_mp4(&session, trim_start_ms, trim_end_ms, speed, show_ripples)
-                }
-            };
+        let mut cfg = AppConfig::load_or_default(&AppConfig::default_config_path());
+        cfg.registry.set_active(&self.project_slug);
+        let record = save_local_capture(&cfg, &bytes, ext, session.width, session.height, None)
+            .map_err(|e| format!("Save failed: {e}"))?;
 
-            let bytes = match encoded {
-                Ok(b) => b,
-                Err(e) => {
-                    let _ = tx.send(ExportJobMsg::Error(format!("{e}")));
-                    return;
-                }
-            };
-
-            let (ext, mime) = match format {
-                VideoFormat::Gif => ("gif", "image/gif"),
-                VideoFormat::Mp4 => ("mp4", "video/mp4"),
-            };
-
-            let mut cfg = AppConfig::load_or_default(&AppConfig::default_config_path());
-            cfg.registry.set_active(&slug);
-            let record = match save_local_capture(
-                &cfg,
-                &bytes,
-                ext,
-                session.width,
-                session.height,
-                None,
-            ) {
-                Ok(r) => r,
-                Err(e) => {
-                    let _ = tx.send(ExportJobMsg::Error(format!("Save failed: {e}")));
-                    return;
-                }
-            };
-
-            if !upload {
-                if let Ok(mut cb) = Clipboard::new() {
-                    let _ = cb.set_text(record.local_path.display().to_string());
-                }
-                let _ = tx.send(ExportJobMsg::Done {
-                    toast: format!("Saved {} ({} KB)", ext.to_uppercase(), bytes.len() / 1024),
-                    close: true,
-                });
-                return;
+        if !upload {
+            if let Ok(mut cb) = Clipboard::new() {
+                let _ = cb.set_text(record.local_path.display().to_string());
             }
+            return Ok(Toast::ok(format!(
+                "Saved {} ({} KB)",
+                ext.to_uppercase(),
+                bytes.len() / 1024
+            )));
+        }
 
-            let Some(token) = cfg.api_token.clone().filter(|t| !t.trim().is_empty()) else {
-                let _ = tx.send(ExportJobMsg::Error(
-                    "No API token configured. Run `capx config set-token <TOKEN>`".into(),
-                ));
-                return;
-            };
-
-            let Ok(client) = MyDayClient::new(cfg.server_url, token) else {
-                let _ = tx.send(ExportJobMsg::Error("Invalid server configuration".into()));
-                return;
-            };
-
-            match client.upload_screenshot(
-                &record,
-                &bytes,
-                mime,
-                None,
-                None,
-                None,
-                expires_in_hours,
-            ) {
-                Ok(uploaded) => {
-                    let _ = update_capture_urls(
-                        &cfg.save_root,
-                        record.id,
-                        &uploaded.id,
-                        &uploaded.share_url,
-                        &uploaded.raw_url,
-                    );
-                    if let Ok(mut cb) = Clipboard::new() {
-                        let _ = cb.set_text(uploaded.share_url.clone());
-                    }
-                    let _ = tx.send(ExportJobMsg::Done {
-                        toast: format!("Uploaded {} & copied link", ext.to_uppercase()),
-                        close: true,
-                    });
-                }
-                Err(e) => {
-                    let _ = tx.send(ExportJobMsg::Error(format!("Upload failed: {e}")));
-                }
-            }
-        });
+        let token = cfg
+            .api_token
+            .clone()
+            .filter(|t| !t.trim().is_empty())
+            .ok_or("No API token configured. Run `capx config set-token <TOKEN>`")?;
+        let client = MyDayClient::new(cfg.server_url.clone(), token)
+            .map_err(|_| "Invalid server configuration".to_string())?;
+        let uploaded = client
+            .upload_screenshot(&record, &bytes, mime, None, None, None, self.expires_in_hours)
+            .map_err(|e| format!("Upload failed (saved locally): {e}"))?;
+        let _ = update_capture_urls(
+            &cfg.save_root,
+            record.id,
+            &uploaded.id,
+            &uploaded.share_url,
+            &uploaded.raw_url,
+        );
+        if let Ok(mut cb) = Clipboard::new() {
+            let _ = cb.set_text(uploaded.share_url.clone());
+        }
+        Ok(Toast::ok(format!("Uploaded {} & copied link", ext.to_uppercase())))
     }
 
     pub fn show(&mut self, ctx: &egui::Context) -> PreviewOutcome {
-        if let Some(rx) = &self.job_rx
-            && let Ok(msg) = rx.try_recv()
-        {
-            self.busy = false;
-            self.job_rx = None;
-            match msg {
-                ExportJobMsg::Done { toast, close } => {
-                    if close {
-                        let preview_id = egui::ViewportId::from_hash_of("capx_rec_preview");
-                        ctx.send_viewport_cmd_to(preview_id, egui::ViewportCommand::Visible(false));
-                        return PreviewOutcome::Close { toast: Some(toast) };
-                    }
-                    self.status_msg = Some(toast);
-                }
-                ExportJobMsg::Error(e) => {
-                    self.status_msg = Some(e);
-                }
-            }
-        }
-
         let total_s = (self.session.duration_ms as f32 / 1000.0).max(0.1);
         let trim_start_ms = (self.trim_start_s * 1000.0).round() as u64;
         let trim_end_ms = (self.trim_end_s * 1000.0).round() as u64;
@@ -436,11 +413,9 @@ impl RecordingPreviewState {
             if self.last_frame_at.elapsed() >= Duration::from_millis(interval_ms) {
                 self.play_idx = (self.play_idx + 1) % valid_indices.len();
                 self.last_frame_at = Instant::now();
-                self.texture = None;
+                self.frame_dirty = true;
             }
             ctx.request_repaint_after(Duration::from_millis(interval_ms));
-        } else if self.busy {
-            ctx.request_repaint_after(Duration::from_millis(50));
         }
 
         let preview_id = egui::ViewportId::from_hash_of("capx_rec_preview");
@@ -454,25 +429,27 @@ impl RecordingPreviewState {
         ctx.show_viewport_immediate(preview_id, builder, |ui_ctx, _class| {
             if ui_ctx.input(|i| i.viewport().close_requested() || i.key_pressed(egui::Key::Escape))
             {
-                outcome = PreviewOutcome::Close { toast: None };
+                outcome = PreviewOutcome::Close;
             }
+            let intro = self.intro.tick(ui_ctx, true, motion::SLOW);
 
-            if !valid_indices.is_empty() && self.texture.is_none() {
+            if !valid_indices.is_empty() && self.frame_dirty {
+                self.frame_dirty = false;
                 let frame_idx = valid_indices[self.play_idx % valid_indices.len()];
                 let frame = &self.session.frames[frame_idx];
                 let mut img = frame.image();
                 if self.show_ripples && !self.session.clicks.is_empty() {
                     apply_click_ripples(&mut img, frame.time_ms, &self.session.clicks, 1.0, 1.0);
                 }
-                let color_img = egui::ColorImage::from_rgba_unmultiplied(
-                    [img.width() as usize, img.height() as usize],
-                    img.as_raw(),
-                );
-                self.texture = Some(ui_ctx.load_texture(
-                    "capx_rec_frame",
-                    color_img,
-                    egui::TextureOptions::LINEAR,
-                ));
+                let size = [img.width() as usize, img.height() as usize];
+                let color_img = egui::ColorImage::from_rgba_unmultiplied(size, img.as_raw());
+                let options = egui::TextureOptions::LINEAR;
+                match &mut self.texture {
+                    // Same size: overwrite the pixels instead of allocating a
+                    // new GPU texture for every played frame.
+                    Some(tex) if tex.size() == size => tex.set_partial([0, 0], color_img, options),
+                    _ => self.texture = Some(ui_ctx.load_texture("capx_rec_frame", color_img, options)),
+                }
             }
 
             egui::CentralPanel::default()
@@ -482,6 +459,7 @@ impl RecordingPreviewState {
                         .inner_margin(egui::Margin::same(14)),
                 )
                 .show(ui_ctx, |ui| {
+                    ui.set_opacity(intro);
                     ui.horizontal(|ui| {
                         ui.label(
                             egui::RichText::new(format!(
@@ -535,8 +513,9 @@ impl RecordingPreviewState {
 
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
-                        if ui
-                            .button(if self.playing { "Pause" } else { "Play" })
+                        if Btn::new(if self.playing { "Pause" } else { "Play" })
+                            .min_size(egui::vec2(50.0, 0.0))
+                            .show(ui)
                             .clicked()
                         {
                             self.playing = !self.playing;
@@ -553,7 +532,7 @@ impl RecordingPreviewState {
                             if self.trim_start_s >= self.trim_end_s {
                                 self.trim_end_s = (self.trim_start_s + 0.1).min(total_s);
                             }
-                            self.texture = None;
+                            self.frame_dirty = true;
                         }
                         ui.label("End:");
                         if ui
@@ -567,7 +546,7 @@ impl RecordingPreviewState {
                             if self.trim_end_s <= self.trim_start_s {
                                 self.trim_start_s = (self.trim_end_s - 0.1).max(0.0);
                             }
-                            self.texture = None;
+                            self.frame_dirty = true;
                         }
                     });
 
@@ -583,24 +562,23 @@ impl RecordingPreviewState {
                         }
                         ui.separator();
                         if ui.checkbox(&mut self.show_ripples, "Click Ripple").changed() {
-                            self.texture = None;
+                            self.frame_dirty = true;
                         }
 
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            let upload_btn = egui::Button::new(
-                                egui::RichText::new("Upload")
-                                    .strong()
-                                    .color(egui::Color32::WHITE),
-                            )
-                            .fill(egui::Color32::from_rgb(16, 185, 129));
-                            if ui.add_enabled(!self.busy, upload_btn).clicked() {
-                                self.start_export(true);
+                            if Btn::new("Upload")
+                                .fg(egui::Color32::WHITE)
+                                .fill(egui::Color32::from_rgb(16, 185, 129))
+                                .show(ui)
+                                .clicked()
+                            {
+                                outcome = PreviewOutcome::Export { upload: true };
                             }
-                            if ui.add_enabled(!self.busy, egui::Button::new("Save")).clicked() {
-                                self.start_export(false);
+                            if Btn::new("Save").show(ui).clicked() {
+                                outcome = PreviewOutcome::Export { upload: false };
                             }
-                            if ui.button("Discard").clicked() {
-                                outcome = PreviewOutcome::Close { toast: None };
+                            if Btn::new("Discard").show(ui).clicked() {
+                                outcome = PreviewOutcome::Close;
                             }
                         });
                     });
@@ -610,13 +588,13 @@ impl RecordingPreviewState {
                         ui.label(
                             egui::RichText::new(msg)
                                 .size(12.0)
-                                .color(egui::Color32::from_rgb(199, 210, 254)),
+                                .color(egui::Color32::from_rgb(252, 165, 165)),
                         );
                     }
                 });
         });
 
-        if matches!(outcome, PreviewOutcome::Close { .. }) {
+        if !matches!(outcome, PreviewOutcome::Continue) {
             ctx.send_viewport_cmd_to(preview_id, egui::ViewportCommand::Visible(false));
         }
         outcome
