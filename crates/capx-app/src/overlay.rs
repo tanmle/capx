@@ -1502,7 +1502,7 @@ impl CapxOverlayApp {
                                     q.y.clamp(sel.y, sel.bottom()),
                                 )
                             };
-                            self.handle_annotation_pointer(&response, clamp(p));
+                            self.handle_annotation_pointer(&response, clamp(p), clamp(origin));
                         }
                     }
                 }
@@ -2258,7 +2258,8 @@ impl CapxOverlayApp {
 }
 
 impl CapxOverlayApp {
-    fn handle_annotation_pointer(&mut self, response: &egui::Response, p: Point) {
+    /// `p` is where the pointer is now, `origin` where the button went down.
+    fn handle_annotation_pointer(&mut self, response: &egui::Response, p: Point, origin: Point) {
         let style = StrokeStyle {
             color: self.active_color,
             width: self.stroke_width,
@@ -2305,26 +2306,31 @@ impl CapxOverlayApp {
                     .rposition(|a| a.hit_test(p, 10.0));
             }
             if response.drag_started() {
+                // A drag is reported only after the pointer has travelled, by
+                // which time it has left the small handle it pressed on. What
+                // was grabbed is decided by where the button went down.
                 if let Some(idx) = self.selected_annotation_idx
                     && let Some(ann) = self.doc.items().get(idx)
-                    && let Some(handle) = hit_ann_handle(ann, p)
+                    && let Some(handle) = hit_ann_handle(ann, origin)
                 {
                     self.resizing_ann_handle = Some(handle);
                     self.ann_before_edit = Some(ann.clone());
-                    self.drag_last_pos = Some(p);
+                    self.doc.set_live(apply_ann_handle_drag(ann.clone(), handle, p));
                     return;
                 }
                 self.selected_annotation_idx = self
                     .doc
                     .items()
                     .iter()
-                    .rposition(|a| a.hit_test(p, 10.0));
+                    .rposition(|a| a.hit_test(origin, 10.0));
                 if let Some(idx) = self.selected_annotation_idx
                     && let Some(ann) = self.doc.items().get(idx)
                 {
                     self.ann_before_edit = Some(ann.clone());
                 }
-                self.drag_last_pos = Some(p);
+                // Measured from the press, so the first stretch of the drag
+                // moves the annotation too.
+                self.drag_last_pos = Some(origin);
             } else if response.dragged() {
                 if let (Some(idx), Some(handle)) =
                     (self.selected_annotation_idx, self.resizing_ann_handle)
