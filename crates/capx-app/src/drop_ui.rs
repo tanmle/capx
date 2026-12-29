@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::io::Cursor;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -137,6 +137,73 @@ fn make_client() -> Result<MyDayClient, String> {
         .filter(|t| !t.trim().is_empty())
         .ok_or_else(|| "No API token configured (`capx config set-token <TOKEN>`)".to_string())?;
     MyDayClient::new(cfg.server_url, token).map_err(|e| format!("Client error: {e}"))
+}
+
+fn file_label(path: &Path) -> String {
+    path.file_name()
+        .map_or_else(|| "file.bin".to_string(), |n| n.to_string_lossy().into_owned())
+}
+
+/// Uploads one file as a drop.
+pub fn drop_file(path: &Path) -> Result<DropItem, String> {
+    let name = file_label(path);
+    let bytes = std::fs::read(path).map_err(|e| format!("Read failed: {e}"))?;
+    make_client()?
+        .create_file_drop(
+            &current_device_name(),
+            &name,
+            mime_from_filename(&name),
+            &bytes,
+            false,
+            None,
+        )
+        .map_err(|e| format!("Upload failed: {e}"))
+}
+
+/// Uploads files sent from Explorer one after another. Files that arrive
+/// while others are uploading join the same batch, which ends in one toast.
+#[cfg(windows)]
+pub fn spawn_file_drops(tx: mpsc::Sender<TrayMsg>, ctx: egui::Context) -> mpsc::Sender<PathBuf> {
+    let (queue, paths) = mpsc::channel::<PathBuf>();
+    std::thread::spawn(move || {
+        let send = |msg| {
+            let _ = tx.send(msg);
+            ctx.request_repaint();
+        };
+        while let Ok(first) = paths.recv() {
+            let mut next = Some(first);
+            let mut dropped = Vec::new();
+            let mut failed = Vec::new();
+            while let Some(path) = next {
+                let name = file_label(&path);
+                send(TrayMsg::FileDropStarted(name.clone()));
+                match drop_file(&path) {
+                    Ok(item) => {
+                        send(TrayMsg::DropCreated(item));
+                        dropped.push(name);
+                    }
+                    Err(e) => failed.push((name, e)),
+                }
+                next = paths.try_recv().ok();
+            }
+            send(TrayMsg::Toast(batch_toast(&dropped, &failed)));
+        }
+    });
+    queue
+}
+
+#[cfg(windows)]
+fn batch_toast(dropped: &[String], failed: &[(String, String)]) -> Toast {
+    match (dropped, failed) {
+        ([name], []) => Toast::ok(format!("Dropped file: {name}")),
+        (_, []) => Toast::ok(format!("Dropped {} files", dropped.len())),
+        ([], [(name, error)]) => Toast::err(format!("{name}: {error}")),
+        (_, [(_, error), ..]) => Toast::err(format!(
+            "{} of {} files failed: {error}",
+            failed.len(),
+            dropped.len() + failed.len()
+        )),
+    }
 }
 
 /// Sends whatever the clipboard holds (a copied file, a path, text, or an
@@ -388,23 +455,11 @@ impl DropPaletteState {
     }
 
     fn upload_file(&mut self, ctx: &egui::Context, path: PathBuf) {
-        let fname = path
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("file.bin")
-            .to_string();
-        let key = self.begin_upload(fname.clone());
+        let key = self.begin_upload(file_label(&path));
         let tx = self.bg_tx.clone();
         let ctx_bg = ctx.clone();
         std::thread::spawn(move || {
-            let res = (|| -> Result<DropItem, String> {
-                let bytes = std::fs::read(&path).map_err(|e| format!("Read failed: {e}"))?;
-                let client = make_client()?;
-                let device = current_device_name();
-                client
-                    .create_file_drop(&device, &fname, mime_from_filename(&fname), &bytes, false, None)
-                    .map_err(|e| format!("Upload failed: {e}"))
-            })();
+            let res = drop_file(&path);
             let _ = tx.send(PaletteBgMsg::Uploaded { key, res });
             ctx_bg.request_repaint();
         });

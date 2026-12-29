@@ -29,6 +29,9 @@ pub enum TrayMsg {
     Capture,
     Shot(ShotMsg),
     DropClipboard,
+    /// A file sent from Explorer began uploading.
+    #[cfg(windows)]
+    FileDropStarted(String),
     OpenDropPalette,
     DropsSynced(Vec<DropItem>),
     /// This device just created a drop; list it without waiting for a sync.
@@ -349,6 +352,13 @@ impl eframe::App for ResidentTrayApp {
                     }
                     self.show_toast(ctx, Toast::busy("Dropping clipboard..."));
                     drop_clipboard_in_background(self.tx.clone(), ctx.clone());
+                }
+                #[cfg(windows)]
+                TrayMsg::FileDropStarted(name) => {
+                    if let Some(mon) = monitor_at_cursor() {
+                        self.active_monitor = mon;
+                    }
+                    self.show_toast(ctx, Toast::busy(format!("Dropping {name}...")));
                 }
                 TrayMsg::OpenDropPalette => {
                     if let Some(palette) = &mut self.drop_palette {
@@ -779,6 +789,10 @@ pub fn run_tray_daemon() -> anyhow::Result<()> {
     // A bench run must not repoint capx:// links at the binary under test.
     if bench.is_none() {
         let _ = crate::register_url_protocol();
+        #[cfg(windows)]
+        if let Err(e) = crate::shell_drop::register_menu() {
+            tracing::warn!("could not add the Explorer menu entry: {e}");
+        }
     }
     updater::cleanup_old_binary();
     let mut config = ConfigCache::new();
@@ -1005,6 +1019,13 @@ pub fn run_tray_daemon() -> anyhow::Result<()> {
                 scale_factor: 1.0,
                 is_primary: true,
             });
+            #[cfg(windows)]
+            if bench.is_none() {
+                let queue = crate::drop_ui::spawn_file_drops(tx.clone(), cc.egui_ctx.clone());
+                crate::shell_drop::listen(move |path| {
+                    let _ = queue.send(path);
+                });
+            }
             let capture_worker = CaptureWorker::spawn(tx.clone(), cc.egui_ctx.clone());
             let export_queue = {
                 let tx = tx.clone();

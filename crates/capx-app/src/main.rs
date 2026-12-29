@@ -12,6 +12,8 @@ mod placement;
 mod recorder_ui;
 #[cfg(windows)]
 mod registry;
+#[cfg(windows)]
+mod shell_drop;
 mod toast;
 mod tray;
 
@@ -65,6 +67,10 @@ enum Commands {
     /// Open a remote screenshot URL or capx://open?... URI for editing
     OpenUrl {
         uri: String,
+    },
+    /// Send a file to MyDay Drop (used by "Drop to CapX" in Explorer)
+    DropFile {
+        path: std::path::PathBuf,
     },
     /// Register capx:// custom URL protocol on this OS
     RegisterProtocol,
@@ -228,6 +234,15 @@ fn main() -> anyhow::Result<()> {
         }
         Commands::OpenUrl { uri } => {
             open_remote_image(&uri, cfg)?;
+        }
+        Commands::DropFile { path } => {
+            #[cfg(windows)]
+            shell_drop::send_to_daemon(&path)?;
+            #[cfg(not(windows))]
+            {
+                drop_ui::drop_file(&path).map_err(anyhow::Error::msg)?;
+                println!("Dropped {}", path.display());
+            }
         }
         Commands::RegisterProtocol => {
             register_url_protocol()?;

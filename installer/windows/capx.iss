@@ -50,6 +50,10 @@ Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: 
 Root: HKCU; Subkey: "Software\Classes\capx"; ValueType: string; ValueData: "URL:CapX Protocol"; Flags: uninsdeletekey
 Root: HKCU; Subkey: "Software\Classes\capx"; ValueType: string; ValueName: "URL Protocol"; ValueData: ""
 Root: HKCU; Subkey: "Software\Classes\capx\shell\open\command"; ValueType: string; ValueData: """{app}\capx.exe"" open-url ""%1"""
+; "Drop to CapX" in Explorer's right-click menu (matches capx-app shell_drop.rs)
+Root: HKCU; Subkey: "Software\Classes\*\shell\CapXDrop"; ValueType: string; ValueData: "Drop to CapX"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\*\shell\CapXDrop"; ValueType: string; ValueName: "Icon"; ValueData: """{app}\capx.exe"",0"
+Root: HKCU; Subkey: "Software\Classes\*\shell\CapXDrop\command"; ValueType: string; ValueData: """{app}\capx.exe"" drop-file ""%1"""
 
 [Run]
 Filename: "{app}\capx.exe"; Description: "{cm:LaunchProgram,CapX}"; Flags: nowait postinstall skipifsilent
