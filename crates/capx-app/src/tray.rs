@@ -18,7 +18,7 @@ use crate::drop_ui::{
 };
 use crate::overlay::{CapxOverlayApp, ExportQueue, OverlayOutcome};
 use crate::motion;
-use crate::placement::{NativeRect, Placement};
+use crate::placement::{NativeRect, Placement, Reveal};
 use crate::recorder_ui::{
     ActiveRecording, PreviewOutcome, RecordingControlAction, RecordingPreviewState,
 };
@@ -52,6 +52,7 @@ struct PinnedWindow {
     texture: Option<egui::TextureHandle>,
     raw_rgba: Vec<u8>,
     pinned_at: Instant,
+    reveal: Reveal,
 }
 
 /// The screens of one capture press. Slots fill in as the worker delivers
@@ -562,6 +563,7 @@ impl eframe::App for ResidentTrayApp {
                     texture: None,
                     raw_rgba: image.into_raw(),
                     pinned_at: Instant::now(),
+                    reveal: Reveal::default(),
                 });
                 ctx.request_repaint();
             }
@@ -608,6 +610,7 @@ impl eframe::App for ResidentTrayApp {
             let win_h = (pin.height as f32 * pin.zoom).clamp(60.0, 900.0);
             let builder = egui::ViewportBuilder::default()
                 .with_inner_size([win_w, win_h])
+                .with_visible(false)
                 .with_decorations(false)
                 .with_always_on_top()
                 .with_resizable(false);
@@ -665,6 +668,7 @@ impl eframe::App for ResidentTrayApp {
                             to_unpin.push(pin_id);
                         }
                     });
+                pin.reveal.tick(ui_ctx);
             });
         }
         if !to_unpin.is_empty() {

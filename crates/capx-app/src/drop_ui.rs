@@ -11,7 +11,7 @@ use eframe::egui;
 use image::{ImageFormat, RgbaImage};
 
 use crate::motion::{self, Btn, Fade};
-use crate::placement::{Placement, anchored_on};
+use crate::placement::{Placement, Reveal, anchored_on};
 use crate::toast::Toast;
 use crate::tray::TrayMsg;
 
@@ -279,6 +279,7 @@ pub struct DropPaletteState {
     closing: Option<Option<Toast>>,
     focus_search: bool,
     placement: Placement,
+    reveal: Reveal,
     initial_pos: [f32; 2],
     save_root: PathBuf,
 }
@@ -314,6 +315,7 @@ impl DropPaletteState {
             closing: None,
             focus_search: true,
             placement: Placement::new(target, false),
+            reveal: Reveal::default(),
             initial_pos,
             save_root,
         };
@@ -611,7 +613,7 @@ impl DropPaletteState {
         let builder = egui::ViewportBuilder::default()
             .with_position(self.initial_pos)
             .with_inner_size([w, h])
-            .with_visible(true)
+            .with_visible(false)
             .with_decorations(false)
             .with_transparent(true)
             .with_always_on_top();
@@ -987,6 +989,7 @@ impl DropPaletteState {
                         );
                     }
                 });
+            self.reveal.tick(ui_ctx);
         });
 
         if !open {

@@ -122,6 +122,45 @@ impl Placement {
     }
 }
 
+/// Shows a window only once its first frame is painted.
+///
+/// winit makes a window visible before sizing and moving it, so one built
+/// visible flashes blank at the OS default bounds and again at its own until
+/// something is drawn. Build it with `.with_visible(false)`, call [`tick`] last
+/// in the viewport closure, and use a fresh `Reveal` for every new window.
+///
+/// [`tick`]: Reveal::tick
+#[derive(Debug, Default)]
+pub struct Reveal {
+    shown: bool,
+}
+
+impl Reveal {
+    pub fn tick(&mut self, ctx: &egui::Context) {
+        self.reveal(ctx, false);
+    }
+
+    /// For windows the mouse passes through. Leave `with_mouse_passthrough`
+    /// off the builder: on Windows, a window made click-through while still
+    /// hidden never appears.
+    pub fn tick_click_through(&mut self, ctx: &egui::Context) {
+        self.reveal(ctx, true);
+    }
+
+    fn reveal(&mut self, ctx: &egui::Context, click_through: bool) {
+        if self.shown {
+            return;
+        }
+        self.shown = true;
+        // Commands run after this frame has been presented.
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+        if click_through {
+            ctx.send_viewport_cmd(egui::ViewportCommand::MousePassthrough(true));
+        }
+        ctx.request_repaint();
+    }
+}
+
 /// Top-left corner (native units) that centers a `size_pts` window horizontally
 /// on `monitor`, `top_pts` points below its top edge.
 pub fn top_center_on(monitor: &MonitorInfo, size_pts: [f32; 2], top_pts: f32) -> NativeRect {

@@ -7,7 +7,7 @@ use capx_capture::MonitorInfo;
 use eframe::egui;
 
 use crate::motion::{self, Fade};
-use crate::placement;
+use crate::placement::{self, Reveal};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToastKind {
@@ -74,6 +74,7 @@ pub struct ToastView {
     /// Shown on the first frame, once fonts exist to measure it with.
     queued: Option<Toast>,
     fade: Fade,
+    reveal: Reveal,
 }
 
 const PILL_H: f32 = 34.0;
@@ -110,7 +111,6 @@ impl ToastView {
             width: (text_w + 54.0).clamp(150.0, 560.0),
             toast,
         });
-        ctx.send_viewport_cmd_to(viewport_id(), egui::ViewportCommand::Visible(true));
         ctx.request_repaint();
     }
 
@@ -126,6 +126,8 @@ impl ToastView {
         let t = self.fade.tick(ctx, open, motion::BASE);
         if !open && !self.fade.visible() {
             self.live = None;
+            // The window is gone with it; the next toast opens a new one.
+            self.reveal = Reveal::default();
             ctx.send_viewport_cmd_to(viewport_id(), egui::ViewportCommand::Visible(false));
             return;
         }
@@ -139,10 +141,9 @@ impl ToastView {
         let builder = egui::ViewportBuilder::default()
             .with_position(pos)
             .with_inner_size(size)
-            .with_visible(true)
+            .with_visible(false)
             .with_decorations(false)
             .with_transparent(true)
-            .with_mouse_passthrough(true)
             .with_taskbar(false)
             .with_always_on_top();
 
@@ -159,6 +160,7 @@ impl ToastView {
                     );
                     paint_pill(ui_ctx, &ui.painter().with_clip_rect(pill), pill, live);
                 });
+            self.reveal.tick_click_through(ui_ctx);
         });
     }
 }

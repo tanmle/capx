@@ -8,7 +8,7 @@ use capx_sync::{AppConfig, MyDayClient, save_local_capture, update_capture_urls}
 use eframe::egui;
 
 use crate::motion::{self, Btn, Fade};
-use crate::placement::{NativeRect, Placement, align_viewport};
+use crate::placement::{NativeRect, Placement, Reveal, align_viewport};
 use crate::toast::Toast;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -36,6 +36,8 @@ pub struct ActiveRecording {
 pub struct RecordingMotion {
     intro: Fade,
     paused: Fade,
+    border_reveal: Reveal,
+    pill_reveal: Reveal,
 }
 
 pub enum RecordingControlAction {
@@ -69,9 +71,9 @@ impl ActiveRecording {
         let border_builder = egui::ViewportBuilder::default()
             .with_position(b_pos)
             .with_inner_size(b_size)
+            .with_visible(false)
             .with_decorations(false)
             .with_transparent(true)
-            .with_mouse_passthrough(true)
             .with_taskbar(false)
             .with_always_on_top();
 
@@ -96,6 +98,7 @@ impl ActiveRecording {
                         egui::StrokeKind::Inside,
                     );
                 });
+            self.motion.border_reveal.tick_click_through(ui_ctx);
         });
 
         // 2. Floating Recording Pill (outside the capture region when possible)
@@ -123,6 +126,7 @@ impl ActiveRecording {
         let pill_builder = egui::ViewportBuilder::default()
             .with_position(pill_pos)
             .with_inner_size([pill_w, pill_h])
+            .with_visible(false)
             .with_decorations(false)
             .with_transparent(true)
             .with_taskbar(false)
@@ -218,6 +222,7 @@ impl ActiveRecording {
                         }
                     });
                 });
+            self.motion.pill_reveal.tick(ui_ctx);
         });
 
         if do_toggle_pause {
@@ -263,6 +268,7 @@ pub struct RecordingPreviewState {
     frame_dirty: bool,
     pub status_msg: Option<String>,
     intro: Fade,
+    reveal: Reveal,
     pub project_slug: String,
     pub project_name: String,
     pub remote_project_id: Option<String>,
@@ -299,6 +305,7 @@ impl RecordingPreviewState {
             frame_dirty: true,
             status_msg: None,
             intro: Fade::default(),
+            reveal: Reveal::default(),
             project_slug,
             project_name,
             remote_project_id,
@@ -316,6 +323,7 @@ impl RecordingPreviewState {
         self.texture = None;
         self.frame_dirty = true;
         self.intro = Fade::default();
+        self.reveal = Reveal::default();
         let ext = match self.format {
             VideoFormat::Gif => "GIF",
             VideoFormat::Mp4 => "MP4",
@@ -422,6 +430,7 @@ impl RecordingPreviewState {
         let builder = egui::ViewportBuilder::default()
             .with_title("CapX Recording Preview")
             .with_inner_size([760.0, 560.0])
+            .with_visible(false)
             .with_decorations(true)
             .with_always_on_top();
 
@@ -592,6 +601,7 @@ impl RecordingPreviewState {
                         );
                     }
                 });
+            self.reveal.tick(ui_ctx);
         });
 
         if !matches!(outcome, PreviewOutcome::Continue) {
